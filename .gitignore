@@ -216,3 +216,12 @@ __marimo__/
 .streamlit/secrets.toml
 .idea
 /data
+
+# Private keys and personal notes
+test_key
+test_key.pub
+ssh_host_key
+ssh_host_key.pub
+*.pem
+*.key
+/app/dane.txt

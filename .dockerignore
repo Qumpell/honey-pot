@@ -1,0 +1,7 @@
+# Allowlist: everything is left out of the image unless listed here.
+*
+
+!requirements.txt
+!main.py
+!schema.sql
+!app/**/*.py
