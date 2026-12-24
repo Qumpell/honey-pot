@@ -96,6 +96,8 @@ class HoneyTelnetSession:
         self._expired = False
         self._history = []
         self._history_index = 0
+        # A line that ended with CR may still be followed by the LF or NUL that belongs to it.
+        self._after_cr = False
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         self.shell = None
         self._prompt = ""
@@ -145,6 +147,11 @@ class HoneyTelnetSession:
                         return ""
                     continue
 
+                # Checked after IAC, as a Telnet command may arrive between CR and its second byte.
+                after_cr, self._after_cr = self._after_cr, False
+                if after_cr and data in (b'\n', b'\x00'):
+                    continue
+
                 # B. Ctrl+C
                 if data == b'\x03':
                     if echo and self.shell:
@@ -163,7 +170,8 @@ class HoneyTelnetSession:
                     continue
 
                 if data in (b'\r', b'\n'):
-                    return await self._handle_enter(data, line_buffer, echo)
+                    self._after_cr = data == b'\r'
+                    return self._handle_enter(line_buffer, echo)
 
                 line_buffer = self._handle_printable_char(data, line_buffer, echo)
 
@@ -338,15 +346,7 @@ class HoneyTelnetSession:
             pass
         return current_buffer
 
-    async def _handle_enter(self, data, line_buffer, echo):
-        if data == b'\r':
-            try:
-                nxt = await asyncio.wait_for(self.reader.read(1), timeout=0.01)
-                if nxt != b'\n':
-                    pass
-            except:
-                pass
-
+    def _handle_enter(self, line_buffer, echo):
         if echo:
             self._write("\r\n")
 
