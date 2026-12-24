@@ -5,6 +5,11 @@ from collections import OrderedDict
 
 from app.config import BRUTE_MIN, BRUTE_MAX, AUTH_RETENTION_PERIOD, MAX_TRACKED_IPS
 
+# Enough for the detection rules (more than 3 users, more than 6 connections) and no more.
+MAX_USERNAMES_PER_IP = 20
+MAX_CONN_TIMES_PER_IP = 20
+MAX_SWEEP_INTERVAL = 60
+
 class AuthManager:
     def __init__(self):
         self._attempts = {}
@@ -20,10 +25,23 @@ class AuthManager:
 
     def _touch(self, ip: str, now: float):
         """Record that ip was seen. If that overfills the table, forget the IP unseen longest."""
+        # What has expired goes first, so that ip starts over if its own state is too old.
+        self._forget_expired(now)
         self._last_seen[ip] = now
         self._last_seen.move_to_end(ip)
         while len(self._last_seen) > MAX_TRACKED_IPS:
             self._forget(next(iter(self._last_seen)))
+
+    def _forget_expired(self, now: float) -> int:
+        """Forget every IP unseen for the retention period and return how many there were."""
+        count = 0
+        while self._last_seen:
+            ip, last_ts = next(iter(self._last_seen.items()))
+            if last_ts >= now - AUTH_RETENTION_PERIOD:
+                break
+            self._forget(ip)
+            count += 1
+        return count
 
     def _forget(self, ip: str):
         self._attempts.pop(ip, None)
@@ -41,7 +59,8 @@ class AuthManager:
             if username:
                 if ip not in self._tried_users:
                     self._tried_users[ip] = set()
-                self._tried_users[ip].add(username)
+                if len(self._tried_users[ip]) < MAX_USERNAMES_PER_IP:
+                    self._tried_users[ip].add(username)
 
             cur = self._attempts.get(ip, 0) + 1
             self._attempts[ip] = cur
@@ -60,28 +79,22 @@ class AuthManager:
             return False, cur, threshold
 
     def is_granted(self, ip: str) -> bool:
+        self._forget_expired(time.time())
         return ip in self._granted
 
     def get_user_count(self, ip: str) -> int:
+        self._forget_expired(time.time())
         return len(self._tried_users.get(ip, set()))
 
     async def _periodic_cleanup(self):
         while True:
-            await asyncio.sleep(1800)
+            await asyncio.sleep(max(1, min(MAX_SWEEP_INTERVAL, AUTH_RETENTION_PERIOD)))
             await self.cleanup_old_data()
 
     async def cleanup_old_data(self):
         async with self._lock:
             now = time.time()
-            expiry_limit = now - AUTH_RETENTION_PERIOD
-
-            expired_ips = [
-                ip for ip, last_ts in self._last_seen.items()
-                if last_ts < expiry_limit
-            ]
-
-            for ip in expired_ips:
-                self._forget(ip)
+            expired = self._forget_expired(now)
 
             for ip, history in list(self._conn_history.items()):
                 recent = [ts for ts in history if now - ts < 60]
@@ -90,9 +103,9 @@ class AuthManager:
                 else:
                     del self._conn_history[ip]
 
-            if expired_ips:
+            if expired:
                 from app.utils import log
-                log.info(f"[AUTH] Cleaned up {len(expired_ips)} expired IP records from memory")
+                log.info(f"[AUTH] Cleaned up {expired} expired IP records from memory")
 
     async def close_cleaning_task(self):
         if self._cleanup_task:
@@ -111,7 +124,8 @@ class AuthManager:
                 self._conn_history[ip] = []
 
             self._conn_history[ip].append(now)
-            self._conn_history[ip] = [ts for ts in self._conn_history[ip] if now - ts < 10]
+            recent = [ts for ts in self._conn_history[ip] if now - ts < 10]
+            self._conn_history[ip] = recent[-MAX_CONN_TIMES_PER_IP:]
 
             return len(self._conn_history[ip]) > 6
 

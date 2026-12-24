@@ -2,13 +2,20 @@ import asyncio
 import codecs
 import random
 import time
+from contextlib import suppress
 
 from app.auth_manager import AuthManager
-from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT
+from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, \
+    MAX_SESSION_DURATION
 from app.db import log_event, PROM_SESSION_GAUGE
 from app.fake_shell import FakeShell
+from app.limits import ConnectionDeadline
 from app.utils import now_iso, log, sanitize_input, EventType, SupportedProtocols, to_json, sanitize_identity, \
     hash_secret, Classification, UNKNOWN, classify_attempt, classify_command
+
+
+# Seconds a closing connection gets to take the remaining output before it is aborted.
+CLOSE_GRACE = 2
 
 
 class HoneyTelnetAuthHandler:
@@ -84,7 +91,8 @@ class HoneyTelnetSession:
         self.auth_manager = auth_manager
         self.auth_handler = HoneyTelnetAuthHandler(auth_manager, peer_info)
         self._cmd_count = 0
-        self._idle_task = None
+        self._deadline = None
+        self._expired = False
         self._history = []
         self._history_index = 0
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
@@ -94,22 +102,11 @@ class HoneyTelnetSession:
         self.auth_activity_detected = False
         self.start_time = time.time()
 
-    def _reset_idle_timeout(self):
-        if self._idle_task and not self._idle_task.done():
-            self._idle_task.cancel()
-        self._idle_task = asyncio.create_task(self._idle_watchdog())
-
-    async def _idle_watchdog(self):
-        try:
-            await asyncio.sleep(SESSION_IDLE_TIMEOUT)
-            self._write("\r\nSession timed out. Closing connection.\r\n")
-            if not self.writer.is_closing():
-                await self._close()
-            log.info(f"[TELNET] Connection closed by watchdog for {self.peer_info['ip']}")
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:
-            log.error(f"[TELNET] Watchdog error: {e}")
+    def _expire(self, reason: str):
+        log.info("[TELNET] Closing connection from %s: %s", self.peer_info["ip"], reason)
+        self._expired = True
+        self._write("\r\nSession timed out. Closing connection.\r\n")
+        self._start_close()
 
     def _write(self, text: str):
         if not self.writer.is_closing():
@@ -123,14 +120,22 @@ class HoneyTelnetSession:
 
         while True:
             try:
+                # Read no more while the client is not taking output, so that it cannot pile up here.
+                # A lost connection is left to read(), which still returns what arrived before.
+                if not self.writer.is_closing():
+                    with suppress(ConnectionError):
+                        await self.writer.drain()
+
                 if len(line_buffer) > MAX_COMMAND_LENGTH:
                     self._write("\r\n-bash: command too long\r\n")
                     return ""
 
                 data = await self.reader.read(1)
-                if not data:
+                # Input already received is ignored once the time is up.
+                if not data or self._expired:
                     return None
-                self._reset_idle_timeout()
+                if self._deadline:
+                    self._deadline.touch()
 
                 # A. Telnet IAC
                 if data == b'\xff':
@@ -206,6 +211,8 @@ class HoneyTelnetSession:
         if not line:
             self._prompt = self.shell.get_prompt()
             self._write(self._prompt)
+            # Nothing else here waits, so a run of blank lines would hold up every other client.
+            await asyncio.sleep(0)
             return True
 
         self._cmd_count += 1
@@ -244,7 +251,7 @@ class HoneyTelnetSession:
         return True
 
     async def run(self):
-        self._reset_idle_timeout()
+        self._deadline = ConnectionDeadline(SESSION_IDLE_TIMEOUT, MAX_SESSION_DURATION, self._expire)
         PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).inc()
         self.writer.write(b'\xff\xfb\x01\xff\xfb\x03')
         try:
@@ -271,22 +278,21 @@ class HoneyTelnetSession:
             if not self.auth_activity_detected:
                 await self._log_scan_event()
             PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
-            if self._idle_task and not self._idle_task.done():
-                self._idle_task.cancel()
-            if not self.writer.is_closing():
-                await self._close()
+            self._deadline.cancel()
+            await self._close()
 
-    async def _close(self):
+    def _start_close(self):
         if self._closed:
             return
         self._closed = True
+        self.writer.close()
+        # close() waits for unsent output, which a client that is not reading never takes.
+        asyncio.get_running_loop().call_later(CLOSE_GRACE, self.writer.transport.abort)
 
-        if not self.writer.is_closing():
-            self.writer.close()
-            try:
-                await self.writer.wait_closed()
-            except ConnectionResetError:
-                pass
+    async def _close(self):
+        self._start_close()
+        with suppress(OSError):
+            await self.writer.wait_closed()
 
     def _handle_backspace(self, line_buffer: str, echo: bool) -> str:
         if len(line_buffer) > 0:

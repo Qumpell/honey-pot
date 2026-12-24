@@ -1,16 +1,14 @@
 import asyncio
 
 from app.auth_manager import AuthManager
-from app.config import MAX_CONCURRENT_SESSIONS
+from app.limits import ConnectionLimiter
 from app.telnet.telnet_session import HoneyTelnetSession
 from app.utils import log, UNKNOWN
 
-_CONN_SEMAPHORE = asyncio.BoundedSemaphore(MAX_CONCURRENT_SESSIONS)
-
-
 class HoneyTelnetServer:
-    def __init__(self, auth_manager: AuthManager):
+    def __init__(self, auth_manager: AuthManager, limiter: ConnectionLimiter | None = None):
         self.auth_manager = auth_manager
+        self.limiter = limiter or ConnectionLimiter.from_config("TELNET")
         self.server = None
         self.sessions = set()
 
@@ -51,23 +49,6 @@ class HoneyTelnetServer:
         log.info("[TELNET] Server stopped")
 
     async def _handle_connection(self, reader, writer):
-        if _CONN_SEMAPHORE.locked():
-            log.warning("[TELNET] Connection limit reached")
-            writer.close()
-            await writer.wait_closed()
-            return
-
-        try:
-            await _CONN_SEMAPHORE.acquire()
-        except asyncio.CancelledError:
-            writer.close()
-            return
-
-        if writer.is_closing():
-            _CONN_SEMAPHORE.release()
-            log.debug("[TELNET] Connection closed while waiting for semaphore")
-            return
-
         peer = writer.get_extra_info("peername")
         sock = writer.get_extra_info("sockname")
         peer_info = {
@@ -76,6 +57,10 @@ class HoneyTelnetServer:
             "dst_port": sock[1] if sock and len(sock) > 1 else 0,
         }
         await self.auth_manager.check_aggressive_scan(peer_info['ip'])
+
+        if not self.limiter.acquire(peer_info['ip']):
+            writer.transport.abort()
+            return
 
         log.info(f"[TELNET] New connection from {peer_info['ip']}:{peer_info['src_port']}")
 
@@ -93,5 +78,5 @@ class HoneyTelnetServer:
             log.error(f"[TELNET] Session error: {e}")
         finally:
             self.sessions.discard(session)
-            _CONN_SEMAPHORE.release()
+            self.limiter.release(peer_info['ip'])
             log.info(f"[TELNET] Connection closed for {peer_info['ip']}:{peer_info['src_port']}")

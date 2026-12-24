@@ -4,6 +4,7 @@ import asyncssh
 import pytest
 
 from app.config import HOST_KEY_PATH
+from app.limits import ConnectionLimiter
 from app.ssh.ssh_server import HoneySSHServer
 from app.startup import ensure_host_key
 from tests.helpers import (
@@ -15,6 +16,7 @@ from tests.helpers import (
     TIMEOUT,
     USERNAME,
     assert_session_logged,
+    connect_ssh,
 )
 
 PROMPT_END = "$ "
@@ -24,10 +26,11 @@ PROMPT_END = "$ "
 async def ssh_port(database, auth_manager, grant_on_second_attempt):
     # start_ssh_honeypot() listens on 0.0.0.0, so the test repeats its listen call on loopback.
     await ensure_host_key()
+    limiter = ConnectionLimiter.from_config("SSH")
     server = await asyncssh.listen(
         host=LOOPBACK,
         port=0,
-        server_factory=lambda: HoneySSHServer(auth_manager=auth_manager),
+        server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
         server_host_keys=[HOST_KEY_PATH],
         encoding="utf-8",
     )
@@ -37,26 +40,11 @@ async def ssh_port(database, auth_manager, grant_on_second_attempt):
     await asyncio.wait_for(server.wait_closed(), TIMEOUT)
 
 
-def connect(port, password):
-    return asyncssh.connect(
-        LOOPBACK,
-        port,
-        username=USERNAME,
-        password=password,
-        preferred_auth="password",
-        # Ignore the developer's own SSH setup.
-        known_hosts=None,
-        client_keys=None,
-        agent_path=None,
-        config=None,
-    )
-
-
 async def test_login_and_command_are_logged(ssh_port, database):
     with pytest.raises(asyncssh.PermissionDenied):
-        await connect(ssh_port, REFUSED_PASSWORD)
+        await connect_ssh(ssh_port, REFUSED_PASSWORD)
 
-    async with connect(ssh_port, GRANTED_PASSWORD) as conn:
+    async with connect_ssh(ssh_port, GRANTED_PASSWORD) as conn:
         process = await conn.create_process(term_type="xterm")
 
         async def read_to_prompt():
