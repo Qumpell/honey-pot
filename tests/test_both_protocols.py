@@ -10,7 +10,7 @@ import asyncssh
 import pytest
 from prometheus_client import REGISTRY
 
-from app import db, session, utils
+from app import session, utils
 from app.ssh.ssh_server import HoneySSHServer
 from app.stats import StatsManager
 from app.telnet.telnet_server import HoneyTelnetServer
@@ -67,9 +67,9 @@ async def telnet_port(telnet_service):
 
 
 @pytest.fixture
-def use_stats(monkeypatch):
+def use_stats(recorder, monkeypatch):
     """Count the events that are stored from now on in the given StatsManager."""
-    return lambda stats: monkeypatch.setattr(db, "_STATS_MANAGER", stats)
+    return lambda stats: monkeypatch.setattr(recorder, "stats", stats)
 
 
 async def stored(database):
@@ -277,13 +277,13 @@ async def test_events_are_counted_and_the_daily_summary_survives_a_restart(
                 await asyncio.sleep(0.01)
 
     before = counted()
-    stats = StatsManager()
+    stats = StatsManager(database)
     use_stats(stats)
     async with connect_ssh(ssh_port):
         pass
     assert await summary_of(stats, 2) == (2, {"password_guess": 1, "honeypot_grant": 1})
 
-    restarted = StatsManager()
+    restarted = StatsManager(database)
     await restarted.load_today_stats()
     use_stats(restarted)
     async with telnet_client(telnet_port) as client:

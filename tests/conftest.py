@@ -16,6 +16,7 @@ os.environ["HP_SSH_HOST_KEY"] = os.path.join(_TMP, "ssh_host_key")
 from app import auth_manager as auth_manager_module  # noqa: E402
 from app import db  # noqa: E402
 from app.limits import ConnectionLimiter  # noqa: E402
+from app.recorder import EventRecorder  # noqa: E402
 from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService  # noqa: E402
 from app.ssh.ssh_server import HoneySSHServer  # noqa: E402
 from app.startup import ensure_host_key, listen_ssh  # noqa: E402
@@ -29,13 +30,21 @@ def pytest_sessionfinish():
 
 
 @pytest.fixture
-async def database(tmp_path, monkeypatch):
+async def database(tmp_path):
     """A fresh database for one test."""
-    # Each test has its own event loop, and a module-level lock can stay bound to an old one.
-    monkeypatch.setattr(db, "_DB_LOCK", asyncio.Lock())
-    await db.init_db(str(tmp_path / "honeypot.db"))
-    yield db
-    await db.close_db()
+    from tests.helpers import finish_tasks
+
+    database = db.Database(str(tmp_path / "honeypot.db"))
+    await database.open()
+    yield database
+    # A write after close() would open the database again and leave it open.
+    await finish_tasks("HoneySSHServer._log_scan_event")
+    await database.close()
+
+
+@pytest.fixture
+def recorder(database):
+    return EventRecorder(database)
 
 
 @pytest.fixture
@@ -46,13 +55,13 @@ async def auth_manager():
 
 
 @pytest.fixture
-def ssh_service(database, auth_manager):
-    return SessionService(database, auth_manager, SSH_PROFILE)
+def ssh_service(recorder, auth_manager):
+    return SessionService(recorder, auth_manager, SSH_PROFILE)
 
 
 @pytest.fixture
-def telnet_service(database, auth_manager):
-    return SessionService(database, auth_manager, TELNET_PROFILE)
+def telnet_service(recorder, auth_manager):
+    return SessionService(recorder, auth_manager, TELNET_PROFILE)
 
 
 @pytest.fixture

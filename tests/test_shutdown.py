@@ -12,7 +12,7 @@ def cleanup_tasks():
             if getattr(task.get_coro(), "__qualname__", "") == "AuthManager._periodic_cleanup"]
 
 
-async def test_shutdown_stops_both_cleanup_tasks(database, monkeypatch):
+async def test_shutdown_stops_both_cleanup_tasks(monkeypatch):
     started = asyncio.Event()
     listen = asyncssh.listen
     start_telnet = HoneyTelnetServer.start
@@ -34,8 +34,6 @@ async def test_shutdown_stops_both_cleanup_tasks(database, monkeypatch):
     monkeypatch.setattr(HoneyTelnetServer, "start", start_telnet_on_loopback)
     monkeypatch.setattr(main, "start_telnet_honeypot", start_last_server)
     monkeypatch.setattr(main, "start_http_server", lambda port: None)
-    # main() registers a stats manager globally; restore the previous one afterwards.
-    monkeypatch.setattr(database, "_STATS_MANAGER", None)
 
     app = asyncio.create_task(main.main())
     async with asyncio.timeout(TIMEOUT):

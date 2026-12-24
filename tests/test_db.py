@@ -1,15 +1,13 @@
-import asyncio
-
 from app import db
 
 
 async def test_database_path_may_be_a_bare_filename(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(db, "_DB_LOCK", asyncio.Lock())
+    database = db.Database("honeypot.db")
     try:
-        await db.init_db("honeypot.db")
-        assert await db.query_recent_logs() == []
+        await database.open()
+        assert await database.query_recent_logs() == []
     finally:
-        await db.close_db()
+        await database.close()
 
     assert (tmp_path / "honeypot.db").is_file()
