@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -141,3 +142,60 @@ async def test_full_table_forgets_the_ip_seen_longest_ago(auth_manager, clock, m
         clock.now += 1
 
     assert tracked_ips(auth_manager) == {first, third, fourth}
+
+
+async def test_expired_grant_is_refused_without_waiting_for_the_sweep(
+        auth_manager, grant_on_second_attempt, clock, monkeypatch):
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
+    for _ in range(2):
+        await auth_manager.register_attempt(IP, "root")
+
+    clock.now += 101
+
+    assert not auth_manager.is_granted(IP)
+    assert auth_manager.get_user_count(IP) == 0
+    assert tracked_ips(auth_manager) == set()
+
+
+async def test_an_attempt_after_expiry_starts_over(
+        auth_manager, grant_on_second_attempt, clock, monkeypatch):
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
+    for _ in range(2):
+        await auth_manager.register_attempt(IP, "root")
+
+    clock.now += 101
+
+    assert await auth_manager.register_attempt(IP, "root") == (False, 1, 2)
+
+
+@pytest.mark.parametrize("retention, longest_wait", [(3600, 60), (10, 10), (0, 1)])
+async def test_expired_state_is_swept_at_least_every_minute(monkeypatch, retention, longest_wait):
+    waits = []
+
+    async def record_wait(seconds):
+        waits.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", retention)
+    monkeypatch.setattr(auth_manager_module, "asyncio", SimpleNamespace(
+        sleep=record_wait, Lock=asyncio.Lock, create_task=asyncio.create_task,
+        CancelledError=asyncio.CancelledError))
+    manager = auth_manager_module.AuthManager()
+    await asyncio.wait([manager._cleanup_task])
+
+    assert waits == [longest_wait]
+
+
+async def test_stored_usernames_are_capped_per_ip(auth_manager):
+    for i in range(1000):
+        await auth_manager.register_attempt(IP, f"user{i}")
+
+    assert auth_manager.get_user_count(IP) == 20
+
+
+async def test_stored_connection_times_are_capped_per_ip(auth_manager, clock):
+    for _ in range(1000):
+        aggressive = await auth_manager.check_aggressive_scan(IP)
+
+    assert aggressive
+    assert len(auth_manager._conn_history[IP]) == 20
