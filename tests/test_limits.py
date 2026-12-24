@@ -34,6 +34,33 @@ def test_one_ip_cannot_take_every_slot():
     assert connections.acquire(OTHER_IP)
 
 
+def test_shared_limiters_count_one_ip_together_and_totals_apart():
+    ssh = limiter(max_total=2, max_per_ip=2)
+    telnet = limiter(max_total=2, max_per_ip=2, share_with=ssh)
+
+    assert ssh.acquire(IP) and telnet.acquire(IP)
+    assert not ssh.acquire(IP) and not telnet.acquire(IP)
+
+    # The total of one protocol does not use up the other's.
+    assert ssh.acquire(OTHER_IP)
+    assert not ssh.acquire("192.0.2.3")
+    assert telnet.acquire("192.0.2.3")
+
+    telnet.release(IP)
+    assert not ssh.acquire(OTHER_IP)  # still full in total
+    ssh.release(OTHER_IP)
+    assert ssh.acquire(IP)
+
+
+def test_shared_limiters_count_the_rate_together(clock):
+    ssh = limiter(rate_max=3)
+    telnet = limiter(rate_max=3, share_with=ssh)
+
+    assert accepted(ssh, IP, 2) + accepted(telnet, IP, 2) == 3
+    clock.now += 60
+    assert accepted(telnet, IP, 2) == 2
+
+
 def test_the_total_limit_covers_all_ips():
     connections = limiter(max_total=3)
 

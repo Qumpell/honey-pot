@@ -2,6 +2,7 @@ import sys
 
 from app.auth_manager import AuthManager
 from app.db import Database
+from app.limits import ConnectionLimiter
 from app.recorder import EventRecorder
 from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService
 from app.ssh.ssh_server import HoneySSHServer
@@ -59,8 +60,12 @@ async def main():
     telnet_auth_manager = AuthManager()
     ssh_service = SessionService(recorder, ssh_auth_manager, SSH_PROFILE)
     telnet_service = SessionService(recorder, telnet_auth_manager, TELNET_PROFILE)
-    ssh_server = await start_ssh_honeypot(ssh_service, port=2222)
-    telnet_server = await start_telnet_honeypot(telnet_service, port=2223)
+    # One limiter for all SSH connections: asyncssh makes a HoneySSHServer for each of them.
+    ssh_limiter = ConnectionLimiter.from_config("SSH")
+    # The per-IP limits count both protocols together.
+    telnet_limiter = ConnectionLimiter.from_config("TELNET", share_with=ssh_limiter)
+    ssh_server = await start_ssh_honeypot(ssh_service, ssh_limiter, port=2222)
+    telnet_server = await start_telnet_honeypot(telnet_service, telnet_limiter, port=2223)
     log.info("Honeypot running. SSH on 2222, Telnet on 2223. Ctrl+C to stop.")
 
     stop_event = asyncio.Event()

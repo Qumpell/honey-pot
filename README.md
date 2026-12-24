@@ -99,8 +99,8 @@ You can configure the honeypot using environment variables defined in .env or vi
 
 - `HP_SSH_HOST_KEY`: Path to SSH host key (default: ssh_host_key).
 - `HP_MAX_CONNS`: Maximum concurrent connections per protocol (default: 50).
-- `HP_MAX_CONNS_PER_IP`: Maximum concurrent connections from one IP per protocol; 0 turns the limit off (default: 10).
-- `HP_CONN_RATE_MAX`: Connections accepted from one IP per protocol within the rate window; 0 turns the limit off (default: 120).
+- `HP_MAX_CONNS_PER_IP`: Maximum concurrent connections from one IP, SSH and Telnet together; 0 turns the limit off (default: 10).
+- `HP_CONN_RATE_MAX`: Connections accepted from one IP within the rate window, SSH and Telnet together; 0 turns the limit off (default: 120).
 - `HP_CONN_RATE_WINDOW`: Length of the rate window in seconds (default: 60).
 - `HP_MAX_CMDS`: Maximum commands per connection (default: 50).
 - `HP_MAX_CMD_LEN`: Maximum command length (default: 256).
@@ -108,7 +108,7 @@ You can configure the honeypot using environment variables defined in .env or vi
 - `HP_MAX_SESSION_DURATION`: Seconds after which a connection is closed even if it is active (default: 600).
 - `HP_BRUTE_MIN/MAX`: Minimum/maximum attempts before granting access (default: 3/7).
 - `HP_AUTH_RETENTION`: Seconds an IP's login attempts and access grant are remembered (default: 3600).
-- `HP_MAX_TRACKED_IPS`: Maximum source IPs kept in memory per protocol; when full, the IP unseen longest is forgotten (default: 10000).
+- `HP_MAX_TRACKED_IPS`: Maximum source IPs kept in each in-memory table; when full, the IP unseen longest is forgotten (default: 10000).
 - `HP_DB_PATH`: Database file path (default: honeypot.db).
 - `GRAFANA_PASSWORD`: Password to grafana.
 

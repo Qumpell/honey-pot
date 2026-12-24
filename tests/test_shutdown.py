@@ -16,14 +16,8 @@ def cleanup_tasks():
             if getattr(task.get_coro(), "__qualname__", "") == "AuthManager._periodic_cleanup"]
 
 
-async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monkeypatch):
-    path = str(tmp_path / "main.db")
-    # What an earlier run left in today's summary, which main() has to carry on from.
-    earlier = db.Database(path)
-    today, seen = datetime.now().strftime("%Y-%m-%d"), now_iso()
-    await earlier.upsert_daily_summary(today, {"scanning": 10}, seen, seen, 10)
-    await earlier.close()
-
+async def start_main(path, monkeypatch):
+    """Run main() on loopback, granting the first password. Return its task and the ports."""
     started = asyncio.Event()
     ports = {}
     listen = asyncssh.listen
@@ -57,6 +51,35 @@ async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monke
     app = asyncio.create_task(main.main())
     async with asyncio.timeout(TIMEOUT):
         await started.wait()
+    return app, ports
+
+
+async def stop_main(app):
+    # Cancelling main() is what Ctrl+C does under asyncio.run().
+    app.cancel()
+    async with asyncio.timeout(TIMEOUT):
+        await app
+
+
+async def test_main_counts_the_per_ip_limit_over_both_protocols(tmp_path, monkeypatch, open_client):
+    monkeypatch.setattr("app.config.MAX_CONNS_PER_IP", 2)
+    app, ports = await start_main(str(tmp_path / "main.db"), monkeypatch)
+
+    clients = [await open_client(ports[protocol]) for protocol in ("ssh", "telnet", "ssh", "telnet")]
+
+    assert [client.served for client in clients] == [True, True, False, False]
+    await stop_main(app)
+
+
+async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monkeypatch):
+    path = str(tmp_path / "main.db")
+    # What an earlier run left in today's summary, which main() has to carry on from.
+    earlier = db.Database(path)
+    today, seen = datetime.now().strftime("%Y-%m-%d"), now_iso()
+    await earlier.upsert_daily_summary(today, {"scanning": 10}, seen, seen, 10)
+    await earlier.close()
+
+    app, ports = await start_main(path, monkeypatch)
     running = cleanup_tasks()
     assert len(running) == 2
 
@@ -68,10 +91,7 @@ async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monke
         await asyncio.wait_for(reader.readuntil(answer), TIMEOUT)
     writer.close()
 
-    # Cancelling main() is what Ctrl+C does under asyncio.run().
-    app.cancel()
-    async with asyncio.timeout(TIMEOUT):
-        await app
+    await stop_main(app)
 
     assert [task for task in running if not task.done()] == []
 
