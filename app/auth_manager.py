@@ -1,10 +1,11 @@
 import asyncio
 import random
 import time
+from bisect import insort
 from collections import OrderedDict
 from dataclasses import dataclass, field
 
-from app.config import BRUTE_MIN, BRUTE_MAX, AUTH_RETENTION_PERIOD, MAX_TRACKED_IPS
+from app.config import BRUTE_MIN, BRUTE_MAX, AUTH_RETENTION_PERIOD, MAX_SESSION_DURATION, MAX_TRACKED_IPS
 
 # Enough for the detection rules (more than 3 users, more than 6 connections) and no more.
 MAX_USERNAMES_PER_IP = 20
@@ -19,7 +20,11 @@ class ScanWindow:
     """The connections from one IP that did not try to log in, during one window."""
     started: float
     connections: int = 0
+    # How many of them the connection limits turned away.
+    refused: int = 0
     aggressive: bool = False
+    # When the latest one was counted.
+    last_seen: float = 0.0
     # The row that stores them, once there is one. The lock is held while it is written.
     row_id: int | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -111,11 +116,10 @@ class AuthManager:
             now = time.time()
             expired = self._forget_expired(now)
 
+            # A connection is recorded when it ends, with the time it arrived. The times are kept
+            # while others from the same burst can still be open.
             for ip, history in list(self._conn_history.items()):
-                recent = [ts for ts in history if now - ts < 60]
-                if recent:
-                    self._conn_history[ip] = recent
-                else:
+                if now - history[-1] > MAX_SESSION_DURATION:
                     del self._conn_history[ip]
 
             if expired:
@@ -131,26 +135,41 @@ class AuthManager:
                 from app.utils import log
                 log.debug("[AUTH] Cleanup task cancelled successfully")
 
-    async def check_aggressive_scan(self, ip: str) -> bool:
+    def now(self) -> float:
+        """The clock that arrival times are given in."""
+        return time.time()
+
+    async def check_aggressive_scan(self, ip: str, arrived: float | None = None) -> bool:
+        """Record when a connection that did not try to log in arrived, which is now if not given.
+
+        True if it was part of a burst: more than 6 such connections from ip within 10 seconds.
+        """
         async with self._lock:
-            now = time.time()
-            self._touch(ip, now)
-            if ip not in self._conn_history:
-                self._conn_history[ip] = []
+            return self._record_arrival(ip, arrived)
 
-            self._conn_history[ip].append(now)
-            recent = [ts for ts in self._conn_history[ip] if now - ts < 10]
-            self._conn_history[ip] = recent[-MAX_CONN_TIMES_PER_IP:]
-
-            return len(self._conn_history[ip]) > 6
-
-    def count_scan(self, ip: str, aggressive: bool) -> ScanWindow:
+    async def count_scan(self, ip: str, arrived: float | None = None, *, refused: bool = False) -> ScanWindow:
         """Count a connection that did not try to log in and return the window it belongs to."""
+        async with self._lock:
+            aggressive = self._record_arrival(ip, arrived)
+            now = time.time()
+            window = self._scans.get(ip)
+            if window is None or now - window.started > SCAN_WINDOW:
+                window = self._scans[ip] = ScanWindow(started=now)
+            window.connections += 1
+            window.refused += refused
+            window.aggressive = window.aggressive or aggressive
+            window.last_seen = now
+            return window
+
+    def _record_arrival(self, ip: str, arrived: float | None) -> bool:
         now = time.time()
         self._touch(ip, now)
-        window = self._scans.get(ip)
-        if window is None or now - window.started > SCAN_WINDOW:
-            window = self._scans[ip] = ScanWindow(started=now)
-        window.connections += 1
-        window.aggressive = window.aggressive or aggressive
-        return window
+        if arrived is None:
+            arrived = now
+        history = self._conn_history.setdefault(ip, [])
+        # Connections end in any order, so their arrival times do not come in order.
+        insort(history, arrived)
+        del history[:-MAX_CONN_TIMES_PER_IP]
+        # Every run of seven, by its first and last time.
+        return any(first <= arrived <= seventh and seventh - first < 10
+                   for first, seventh in zip(history, history[6:]))

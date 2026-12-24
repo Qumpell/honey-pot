@@ -61,11 +61,11 @@ class HoneyTelnetServer:
             src_port=peer[1] if peer and len(peer) > 1 else 0,
             dst_port=sock[1] if sock and len(sock) > 1 else 0,
         )
-        aggressive = await self.service.auth_manager.check_aggressive_scan(peer_info.ip)
+        arrived = self.service.auth_manager.now()
 
         if not self.limiter.acquire(peer_info.ip):
             writer.transport.abort()
-            self.service.count_refused(peer_info.ip, aggressive)
+            await self.service.count_refused(peer_info, arrived)
             return
 
         log.info(f"[TELNET] New connection from {peer_info.ip}:{peer_info.src_port}")
@@ -74,7 +74,7 @@ class HoneyTelnetServer:
             reader=reader,
             writer=writer,
             client=self.service.open(peer_info),
-            aggressive=aggressive,
+            arrived=arrived,
         )
         self.sessions.add(session)
         handler = asyncio.current_task()

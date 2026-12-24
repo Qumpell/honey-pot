@@ -92,8 +92,7 @@ def tracked_ips(manager):
 
 
 async def connect_without_auth(manager, ip):
-    await manager.check_aggressive_scan(ip)
-    manager.count_scan(ip, False)
+    await manager.count_scan(ip)
 
 
 async def test_cleanup_removes_expired_scanner_ips(auth_manager, clock, monkeypatch):
@@ -110,7 +109,7 @@ async def test_cleanup_removes_expired_scanner_ips(auth_manager, clock, monkeypa
 async def test_cleanup_drops_empty_connection_histories(auth_manager, clock):
     await auth_manager.check_aggressive_scan(IP)
 
-    clock.now += 61
+    clock.now += auth_manager_module.MAX_SESSION_DURATION + 1
     await auth_manager.cleanup_old_data()
 
     assert IP not in auth_manager._conn_history

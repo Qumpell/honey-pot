@@ -228,7 +228,7 @@ async def test_telnet_probe_is_stored_as_a_scan(telnet_port, database, sent):
     assert without_details(await stored(database)) == [scan_row("telnet")]
 
 
-async def test_telnet_username_without_a_password_is_not_a_scan(telnet_port, database):
+async def test_telnet_username_without_a_password_is_a_scan(telnet_port, database):
     async with telnet_client(telnet_port) as client:
         await client.read_to("login: ")
         client.send(USERNAME)
@@ -236,7 +236,7 @@ async def test_telnet_username_without_a_password_is_not_a_scan(telnet_port, dat
         client.writer.write_eof()
         await client.read_to_end()
 
-    assert await stored(database) == []
+    assert without_details(await stored(database)) == [scan_row("telnet")]
 
 
 async def test_telnet_refuses_a_login_whose_own_attempt_was_not_granted(

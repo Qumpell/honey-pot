@@ -15,12 +15,11 @@ CLOSE_GRACE = 2
 
 
 class HoneyTelnetSession:
-    def __init__(self, reader, writer, client: ClientSession, aggressive: bool):
+    def __init__(self, reader, writer, client: ClientSession, arrived: float):
         self.reader = reader
         self.writer = writer
         self.client = client
-        # Whether the connection arrived as part of a burst.
-        self.aggressive = aggressive
+        self.arrived = arrived
         self._deadline = None
         self._expired = False
         self._history = []
@@ -118,12 +117,12 @@ class HoneyTelnetSession:
             if not username.strip():
                 continue
 
-            self.auth_activity_detected = True
-
             self._write("Password: ")
             password = await self._read_line(echo=False)
             if password is None:
                 return False
+            # A username alone is not a login attempt, so the connection still counts as a scan.
+            self.auth_activity_detected = True
 
             # Only this attempt's own grant counts, so that every shell has its auth_granted row.
             if await self.client.password_attempt(username, password):
@@ -187,7 +186,7 @@ class HoneyTelnetSession:
             log.error(f"[TELNET] Session error: {e}")
         finally:
             if not self.auth_activity_detected:
-                await self.client.record_scan(self.aggressive)
+                await self.client.record_scan(self.arrived)
             PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
             self._deadline.cancel()
             await self._close()

@@ -7,6 +7,7 @@ import asyncio
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum, auto
 from typing import Protocol
 
@@ -95,20 +96,19 @@ class SessionService:
     def open(self, peer: Peer) -> "ClientSession":
         return ClientSession(self, peer)
 
-    def count_refused(self, ip: str, aggressive: bool):
+    async def count_refused(self, peer: Peer, arrived: float):
         """Count a connection that was refused, which never got the chance to log in.
 
-        It does not create a row. An existing row is updated a little later, once for all the refusals
-        until then, so that a flood of them is not a flood of writes.
+        Its scan row is written a little later, once for all the refusals until then, so that a flood
+        of them is not a flood of writes.
         """
-        if ip == UNKNOWN:
+        if peer.ip == UNKNOWN:
             return
-        window = self.auth_manager.count_scan(ip, aggressive)
-        # Without a row, the count goes into the one that the next scan from this address creates.
-        if window.row_id is None or window in self._waiting:
+        window = await self.auth_manager.count_scan(peer.ip, arrived, refused=True)
+        if window in self._waiting:
             return
         self._waiting.add(window)
-        task = asyncio.create_task(self._update_scan_later(window))
+        task = asyncio.create_task(self._write_scan_later(self.open(peer), window))
         self._scan_writes.add(task)
         task.add_done_callback(self._scan_writes.discard)
 
@@ -117,27 +117,23 @@ class SessionService:
         self._closing.set()
         await asyncio.gather(*self._scan_writes)
 
-    async def _update_scan_later(self, window: ScanWindow):
+    async def _write_scan_later(self, client: "ClientSession", window: ScanWindow):
         with suppress(TimeoutError):
             await asyncio.wait_for(self._closing.wait(), SCAN_UPDATE_DELAY)
         # A refusal from here on may miss this write, so it has to schedule another.
         self._waiting.discard(window)
         try:
-            async with window.lock:
-                await self.update_scan(window)
+            await client.write_scan(window)
         except Exception as e:
-            log.error("[%s] Failed to update a scan row: %s", self.profile.protocol.name, e)
-
-    async def update_scan(self, window: ScanWindow):
-        """Bring the row of a window up to date. The caller holds the window's lock."""
-        assert window.row_id is not None
-        await self.store.update_details(window.row_id, to_json(self.scan_details(window)))
+            log.error("[%s] Failed to write a scan row: %s", self.profile.protocol.name, e)
 
     def scan_details(self, window: ScanWindow) -> dict:
         return {
             **self.profile.scan_details,
             "connections": window.connections,
+            "refused": window.refused,
             "conn_frequency": "high" if window.aggressive else "low",
+            "last_seen": datetime.fromtimestamp(window.last_seen, timezone.utc).isoformat(),
         }
 
 
@@ -211,26 +207,28 @@ class ClientSession:
             return CommandResult(Outcome.EXIT)
         return CommandResult(Outcome.OUTPUT, output)
 
-    async def record_scan(self, aggressive: bool):
-        """Count a connection that ended without a login in the scan row of its address.
-
-        aggressive says whether it arrived as part of a burst.
-        """
+    async def record_scan(self, arrived: float):
+        """Count a connection that ended without a login in the scan row of its address."""
         ip = self.peer.ip
         if ip == UNKNOWN:
             log.info("[%s] Scan event skipped: peer IP is UNKNOWN", self._tag)
             return
 
-        window = self.service.auth_manager.count_scan(ip, aggressive)
+        window = await self.service.auth_manager.count_scan(ip, arrived)
         log.info("[%s] Detected SCAN/PROBE from %s (Disconnect without auth)", self._tag, ip)
+        await self.write_scan(window)
+
+    async def write_scan(self, window: ScanWindow):
+        """Create the row of a scan window, or bring its details up to date."""
         # Held so that connections ending together create one row.
         async with window.lock:
+            details = self.service.scan_details(window)
             if window.row_id is None:
                 window.row_id = await self._record(
                     EventType.CONNECTION_CLOSED, "Connection closed without auth",
-                    {"reason": "scan_detected"}, Classification.SCANNING, self.service.scan_details(window))
+                    {"reason": "scan_detected"}, Classification.SCANNING, details)
             else:
-                await self.service.update_scan(window)
+                await self.service.store.update_details(window.row_id, to_json(details))
 
     async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
                             classification: Classification, granted: bool, attempts: int, threshold: int):

@@ -70,13 +70,10 @@ class HoneySSHServer(asyncssh.SSHServer):
         log.debug("[SSH] connection_made() called")
         self.conn = conn
         self.client = self.service.open(self._get_peer())
-        # Whether the connection arrived as part of a burst. connection_made() cannot wait for it.
-        self._aggressive = asyncio.create_task(
-            self.auth_manager.check_aggressive_scan(self.client.peer.ip))
+        self._arrived = self.auth_manager.now()
         if not self.limiter.acquire(self.client.peer.ip):
             self._refused = True
-            self._aggressive.add_done_callback(
-                lambda task: self.service.count_refused(self.client.peer.ip, task.result()))
+            self._run_scan_task(self.service.count_refused(self.client.peer, self._arrived))
             # abort() sends nothing; close() would send an SSH message ahead of the version banner.
             conn.abort()
             return
@@ -125,7 +122,7 @@ class HoneySSHServer(asyncssh.SSHServer):
         return session
 
     def connection_lost(self, exc):
-        # A refused connection leaves no trace beyond the limiter's warning.
+        # A refused connection was counted when it arrived, and there is nothing else to do.
         if self._refused:
             return
         log.info(f"[SSH] connection_lost() called with exc={exc}")
@@ -135,15 +132,20 @@ class HoneySSHServer(asyncssh.SSHServer):
         log.debug(f"[SSH] Connection lost. auth_activity_detected={self.auth_activity_detected}")
         if not self.auth_activity_detected:
             log.info(f"[SSH] Creating scan event task for {self.client.peer.ip}")
-            task = asyncio.create_task(self._log_scan_event())
-            task.add_done_callback(self._log_scan_error_handler)
-            self._scan_tasks.add(task)
-            task.add_done_callback(self._scan_tasks.discard)
+            self._run_scan_task(self._log_scan_event())
         else:
             log.info(f"[SSH] NOT logging scan event because auth_activity_detected=True")
         if self._slot_held:
             self.limiter.release(self.client.peer.ip)
             self._slot_held = False
+
+    @classmethod
+    def _run_scan_task(cls, coroutine):
+        """Run scan counting in the background. close_all_sessions() waits for it."""
+        task = asyncio.create_task(coroutine)
+        cls._scan_tasks.add(task)
+        task.add_done_callback(cls._scan_tasks.discard)
+        task.add_done_callback(cls._log_scan_error_handler)
 
     @staticmethod
     def _log_scan_error_handler(task):
@@ -165,7 +167,7 @@ class HoneySSHServer(asyncssh.SSHServer):
 
     async def _log_scan_event(self):
         try:
-            await self.client.record_scan(await self._aggressive)
+            await self.client.record_scan(self._arrived)
         except Exception as e:
             log.error(
                 f"[SSH] Exception in _log_scan_event: {e}", exc_info=True)
