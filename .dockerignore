@@ -5,3 +5,9 @@
 !main.py
 !schema.sql
 !app/**/*.py
+
+# Needed by the test stage only.
+!requirements-dev.txt
+!pyproject.toml
+!check.py
+!tests/**/*.py
