@@ -33,6 +33,61 @@ def test_cd_to_a_missing_directory_fails(shell):
     assert shell.handle_line("pwd") == "/home/admin\n"
 
 
+@pytest.mark.parametrize("path", [
+    "/tmp", "/usr", "/usr/bin", "/usr/lib", "/usr/local", "/usr/sbin", "/usr/share",
+])
+def test_cd_into_a_directory_that_ls_lists(shell, path):
+    assert shell.handle_line(f"cd {path}") == ""
+    assert shell.handle_line("pwd") == f"{path}\n"
+
+
+def test_an_empty_directory_lists_nothing(shell):
+    assert shell.handle_line("ls /tmp") == ""
+    assert shell.handle_line("ls -l /tmp") == ""
+
+
+def test_tmp_is_writable(shell):
+    shell.handle_line("cd /tmp")
+
+    assert shell.handle_line("mkdir work") == ""
+    assert shell.handle_line("ls") == "work\n"
+
+
+@pytest.mark.parametrize("command, status", [
+    ("whoami", 0),
+    ("cd /tmp", 0),
+    ("frobnicate", 127),
+    ("cd /nope", 1),
+    ("cat nope", 1),
+    ("cat /etc", 1),
+    ("ls /nope", 2),
+    ("mkdir", 1),
+    ("mkdir /nope/work", 1),
+    ("sudo", 1),
+    ("sudo su", 1),
+])
+def test_status_of_the_last_command(shell, command, status):
+    shell.handle_line(command)
+
+    assert shell.status == status
+
+
+@pytest.mark.parametrize("lines, status", [
+    (["exit"], 0),
+    (["frobnicate", "exit"], 127),
+    (["exit 3"], 3),
+    (["frobnicate", "exit 0"], 0),
+    (["exit 256"], 0),
+    (["exit nope"], 2),
+    (["exit -1"], 255),
+])
+def test_exit_status(shell, lines, status):
+    results = [shell.handle_line(line) for line in lines]
+
+    assert results[-1] == "__EXIT__"
+    assert shell.status == status
+
+
 def test_ls_lists_a_directory(shell):
     assert "README.txt" in shell.handle_line("ls").split()
     assert {".", "..", ".ssh"} <= set(shell.handle_line("ls -a").split())

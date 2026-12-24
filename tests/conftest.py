@@ -13,8 +13,14 @@ for _name in [name for name in os.environ if name.startswith("HP_")]:
 os.environ["HP_DB_PATH"] = os.path.join(_TMP, "honeypot.db")
 os.environ["HP_SSH_HOST_KEY"] = os.path.join(_TMP, "ssh_host_key")
 
+import asyncssh  # noqa: E402
+
 from app import auth_manager as auth_manager_module  # noqa: E402
 from app import db  # noqa: E402
+from app.config import HOST_KEY_PATH  # noqa: E402
+from app.limits import ConnectionLimiter  # noqa: E402
+from app.ssh.ssh_server import HoneySSHServer  # noqa: E402
+from app.startup import ensure_host_key  # noqa: E402
 
 # Gives failed asserts in the shared helpers the same detail as asserts in test files.
 pytest.register_assert_rewrite("tests.helpers")
@@ -39,6 +45,38 @@ async def auth_manager():
     manager = auth_manager_module.AuthManager()
     yield manager
     await manager.close_cleaning_task()
+
+
+@pytest.fixture
+async def start_server(database, auth_manager, monkeypatch):
+    """Start an SSH honeypot on loopback that grants the first password."""
+    from tests.helpers import LOOPBACK, TIMEOUT, finish_tasks
+
+    monkeypatch.setattr("app.auth_manager.BRUTE_MIN", 1)
+    monkeypatch.setattr("app.auth_manager.BRUTE_MAX", 1)
+    await ensure_host_key()
+    servers = []
+
+    async def start(limiter=None):
+        limiter = limiter or ConnectionLimiter.from_config("SSH")
+        server = await asyncssh.listen(
+            host=LOOPBACK,
+            port=0,
+            server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
+            server_host_keys=[HOST_KEY_PATH],
+            encoding="utf-8",
+        )
+        servers.append(server)
+        return server.get_port()
+
+    yield start
+    await HoneySSHServer.close_all_sessions()
+    for server in servers:
+        server.close()
+        await asyncio.wait_for(server.wait_closed(), TIMEOUT)
+    await finish_tasks("HoneySSHSession._process_buffer")
+    await finish_tasks("HoneySSHSession._run_exec")
+    await finish_tasks("HoneySSHSession._log_command")
 
 
 @pytest.fixture

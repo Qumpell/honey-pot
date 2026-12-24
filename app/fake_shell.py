@@ -20,6 +20,8 @@ class FakeShell:
             "LANG": "en_US.UTF-8"
         }
         self.hist = []
+        # Exit status of the last command.
+        self.status = 0
         self._init_fs()
 
     def get_prompt(self):
@@ -40,6 +42,13 @@ class FakeShell:
             "/": ["bin", "boot", "dev", "etc", "home", "lib", "proc", "root", "run", "sbin", "tmp", "usr", "var"],
             "/etc": ["passwd", "shadow", "hostname", "os-release", "apt", "network", "ssh"],
             "/home": [self.username],
+            "/tmp": [],
+            "/usr": ["bin", "lib", "local", "sbin", "share"],
+            "/usr/bin": [],
+            "/usr/lib": [],
+            "/usr/local": [],
+            "/usr/sbin": [],
+            "/usr/share": [],
             f"/home/{self.username}": ["README.txt", ".bash_history", ".bashrc", ".profile", ".ssh"],
             f"/home/{self.username}/.ssh": ["authorized_keys"],
             "/var": ["log", "mail", "run", "www"],
@@ -77,9 +86,16 @@ class FakeShell:
             pass
 
         if cmd in ("exit", "logout", "quit"):
+            # Without an argument the status of the last command stays.
+            if args:
+                try:
+                    self.status = int(args[0]) % 256
+                except ValueError:
+                    self.status = 2
             return "__EXIT__"
 
-        elif cmd == "pwd":
+        self.status = 0
+        if cmd == "pwd":
             return self.cwd + "\n"
 
         elif cmd == "whoami":
@@ -95,8 +111,8 @@ class FakeShell:
             return self._cmd_cat(args)
 
         elif cmd == "sudo":
-            if not args: return "usage: sudo -h | -K | -k | -V\n"
-            return f"[sudo] password for {self.username}: \nsorry, try again.\n"
+            if not args: return self._fail("usage: sudo -h | -K | -k | -V\n")
+            return self._fail(f"[sudo] password for {self.username}: \nsorry, try again.\n")
 
         elif cmd == "uname":
             if "-a" in args:
@@ -112,7 +128,7 @@ class FakeShell:
             )
 
         elif cmd == "mkdir":
-            if not args: return "mkdir: missing operand\n"
+            if not args: return self._fail("mkdir: missing operand\n")
             new_dir = args[0]
             full_path = self._resolve_path(new_dir)
             parent = os.path.dirname(full_path)
@@ -121,12 +137,16 @@ class FakeShell:
                 if os.path.basename(full_path) not in self.fs[parent]:
                     self.fs[parent].append(os.path.basename(full_path))
                 return ""
-            return f"mkdir: cannot create directory '{new_dir}': No such file or directory\n"
+            return self._fail(f"mkdir: cannot create directory '{new_dir}': No such file or directory\n")
 
         elif cmd == "history":
             return "".join(f" {i+1}  {h}\n" for i, h in enumerate(self.hist))
 
-        return f"bash: {html.escape(cmd)}: command not found\n"
+        return self._fail(f"bash: {html.escape(cmd)}: command not found\n", 127)
+
+    def _fail(self, message, status=1):
+        self.status = status
+        return message
 
     def _cmd_ls(self, args):
         show_long = any("l" in arg for arg in args if arg.startswith("-"))
@@ -141,6 +161,8 @@ class FakeShell:
                 entries = [".", ".."] + entries
 
             entries.sort()
+            if not entries:
+                return ""
 
             if show_long:
                 output = []
@@ -157,7 +179,8 @@ class FakeShell:
             else:
                 return "  ".join(entries) + "\n"
 
-        return f"ls: cannot access '{path_args[0] if path_args else ''}': No such file or directory\n"
+        return self._fail(
+            f"ls: cannot access '{path_args[0] if path_args else ''}': No such file or directory\n", 2)
 
     def _get_file_details(self, name, full_path):
         is_dir = full_path in self.fs
@@ -214,8 +237,8 @@ class FakeShell:
             content = self.files[target]
             return content if content.endswith("\n") else content + "\n"
         if target in self.fs:
-            return f"cat: {args[0]}: Is a directory\n"
-        return f"cat: {args[0]}: No such file or directory\n"
+            return self._fail(f"cat: {args[0]}: Is a directory\n")
+        return self._fail(f"cat: {args[0]}: No such file or directory\n")
 
     def _cmd_cd(self, args):
         target_path = args[0] if args else "~"
@@ -224,4 +247,4 @@ class FakeShell:
             self.cwd = new_cwd
             self.env["PWD"] = self.cwd
             return ""
-        return f"bash: cd: {target_path}: No such file or directory\n"
+        return self._fail(f"bash: cd: {target_path}: No such file or directory\n")
