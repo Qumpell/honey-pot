@@ -1,5 +1,6 @@
 """What the SSH server accepts from a client and sends back, byte for byte."""
 import asyncio
+import re
 
 import pytest
 
@@ -16,3 +17,28 @@ async def test_bytes_that_are_not_utf8_do_not_drop_the_connection(start_server, 
         await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
 
     assert await logged_commands(database) == ["echo \\xff\\xfe hi", "whoami", "exit"]
+
+
+@pytest.mark.parametrize("options, line_end", [
+    ({}, "\n"),
+    ({"term_type": "xterm"}, "\r\n"),
+    # A terminal whose type has no name.
+    ({"request_pty": "force", "term_type": ""}, "\r\n"),
+], ids=["no terminal", "terminal", "unnamed terminal"])
+async def test_shell_line_endings(start_server, options, line_end):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process(**options)
+
+        async def read_to_prompt():
+            return await asyncio.wait_for(process.stdout.readuntil("$ "), TIMEOUT)
+
+        output = await read_to_prompt()
+        process.stdin.write("ls -a\n")
+        output += await read_to_prompt()
+        process.stdin.write("exit\n")
+        output += await asyncio.wait_for(process.stdout.read(), TIMEOUT)
+
+    assert "Welcome to Ubuntu" in output and "logout" in output
+    assert set(re.findall(r"\r*\n", output)) == {line_end}

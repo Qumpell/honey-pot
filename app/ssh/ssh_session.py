@@ -161,9 +161,10 @@ class HoneySSHSession(asyncssh.SSHServerSession):
     def _write(self, text: str):
         # Nothing follows a disconnect, even from a command that was still being logged.
         if self._chan and not self._chan.is_closing() and not self.server.closing:
-            # A single command gets bare newlines, as from a real server. If the client asked for a
-            # terminal, asyncssh adds the carriage returns itself.
-            if self._exec_command is None:
+            # As from a real server, a client without a terminal gets bare newlines. With one,
+            # asyncssh adds the carriage returns itself, unless the terminal type is empty.
+            text = text.replace("\r\n", "\n")
+            if self._chan.get_terminal_type() == "":
                 text = text.replace("\n", "\r\n")
             self._chan.write(text)
             self.server.check_unsent_output()
@@ -194,14 +195,15 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self._exec_command = command
         return True
 
+    def shell_requested(self):
+        return self._create_shell()
+
     def session_started(self):
-        # Output and exit status may only follow the reply that accepts the request.
+        # Output and exit status may only follow the reply that accepts the request. asyncssh also
+        # converts newlines for a terminal from here on only.
         if self._exec_command is not None:
             self._start_task(self._run_exec(self._exec_command))
-
-    def shell_requested(self):
-        if not self._create_shell():
-            return False
+            return
 
         self._prompt = self.shell.get_prompt()
         banner = (
@@ -212,7 +214,6 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         )
         self._write(banner)
         self._write(self._prompt)
-        return True
 
     def eof_received(self):
         log.info("[SSH] EOF received")
