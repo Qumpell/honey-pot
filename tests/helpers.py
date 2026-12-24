@@ -1,0 +1,24 @@
+"""Values and checks shared by the SSH and Telnet end-to-end tests."""
+import json
+
+LOOPBACK = "127.0.0.1"
+TIMEOUT = 10
+USERNAME = "admin"
+REFUSED_PASSWORD = "first-guess"
+GRANTED_PASSWORD = "second-guess"
+COMMAND = "whoami"
+EXIT_COMMAND = "exit"
+
+
+async def assert_session_logged(database, protocol, port):
+    """One refused login, one granted login, then COMMAND and EXIT_COMMAND."""
+    rows = list(reversed(await database.query_recent_logs()))
+
+    assert [row["event_type"] for row in rows] == [
+        "auth_attempt", "auth_attempt", "auth_granted", "command", "command",
+    ]
+    for row in rows:
+        assert (row["protocol"], row["src_ip"], row["dst_port"]) == (protocol, LOOPBACK, port)
+    assert json.loads(rows[0]["parsed"])["username"] == USERNAME
+    assert rows[2]["classification"] == "honeypot_grant"
+    assert (rows[3]["raw"], rows[3]["classification"]) == (COMMAND, "reconnaissance")

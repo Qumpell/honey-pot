@@ -1,0 +1,77 @@
+from types import SimpleNamespace
+
+import pytest
+
+from app import auth_manager as auth_manager_module
+
+IP = "192.0.2.1"
+OTHER_IP = "192.0.2.2"
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Replace the clock that AuthManager reads; tests move clock.now by hand."""
+    fake = SimpleNamespace(now=1_000_000.0)
+    fake.time = lambda: fake.now
+    monkeypatch.setattr(auth_manager_module, "time", fake)
+    return fake
+
+
+async def test_access_is_granted_on_reaching_the_threshold(auth_manager, grant_on_second_attempt):
+    assert await auth_manager.register_attempt(IP, "root") == (False, 1, 2)
+    assert not auth_manager.is_granted(IP)
+
+    assert await auth_manager.register_attempt(IP, "root") == (True, 2, 2)
+    assert auth_manager.is_granted(IP)
+    assert not auth_manager.is_granted(OTHER_IP)
+
+
+async def test_threshold_is_in_range_and_fixed_per_ip(auth_manager):
+    for i in range(20):
+        ip = f"198.51.100.{i}"
+        _, _, first = await auth_manager.register_attempt(ip, "root")
+        _, _, second = await auth_manager.register_attempt(ip, "root")
+
+        assert auth_manager_module.BRUTE_MIN <= first <= auth_manager_module.BRUTE_MAX
+        assert second == first
+
+
+async def test_distinct_usernames_are_counted_per_ip(auth_manager):
+    for username in ("root", "root", "admin", ""):
+        await auth_manager.register_attempt(IP, username)
+
+    assert auth_manager.get_user_count(IP) == 2
+    assert auth_manager.get_user_count(OTHER_IP) == 0
+
+
+async def test_cleanup_forgets_only_expired_ips(
+        auth_manager, grant_on_second_attempt, clock, monkeypatch):
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
+    for _ in range(2):
+        await auth_manager.register_attempt(IP, "root")
+
+    clock.now += 60
+    await auth_manager.register_attempt(OTHER_IP, "admin")
+    clock.now += 60
+    await auth_manager.cleanup_old_data()
+
+    assert not auth_manager.is_granted(IP)
+    assert auth_manager.get_user_count(IP) == 0
+    assert auth_manager.get_user_count(OTHER_IP) == 1
+    assert await auth_manager.register_attempt(IP, "root") == (False, 1, 2)
+
+
+async def test_scan_is_aggressive_from_the_seventh_connection_in_ten_seconds(auth_manager, clock):
+    for _ in range(6):
+        assert not await auth_manager.check_aggressive_scan(IP)
+    assert await auth_manager.check_aggressive_scan(IP)
+    assert not await auth_manager.check_aggressive_scan(OTHER_IP)
+
+    clock.now += 11
+    assert not await auth_manager.check_aggressive_scan(IP)
+
+
+async def test_close_stops_the_cleanup_task(auth_manager):
+    await auth_manager.close_cleaning_task()
+
+    assert auth_manager._cleanup_task.done()

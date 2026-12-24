@@ -67,6 +67,17 @@ The project is configured to automatically set up the monitoring environment:
 * **Data Sources**: Prometheus is automatically connected to Grafana.
 * **Dashboards**: The "Honeypot Dashboard" is automatically imported from `grafana/dashboards/honeypot.json`.
 
+## Running the Checks
+
+With Python 3.12, install the development tools once (in a virtual environment), then run lint, type checks and tests with one command:
+
+```bash
+pip install -r requirements-dev.txt
+python check.py
+```
+
+`docker compose build` runs the same command in a test stage and fails if any check fails.
+
 ## Testing and Verification
 
 1. **Simulate an attack**:
