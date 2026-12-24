@@ -31,14 +31,21 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.peer_info: dict = {}
         # Counted for the whole connection, so that a new channel does not start over.
         self.command_count = 0
+        # closing: run and write nothing more. finished: record nothing more either.
         self.closing = False
+        self.finished = False
         self.sessions = set()
         self._deadline = None
 
     def disconnect(self):
-        """Close the connection and accept no more commands from it."""
+        """Close the connection. Commands that have already arrived are still recorded."""
         self.closing = True
         self.conn.close()
+
+    def finish(self):
+        """Close a session that is over, after exit or the command limit."""
+        self.finished = True
+        self.disconnect()
 
     def touch(self):
         """Record activity from the client."""

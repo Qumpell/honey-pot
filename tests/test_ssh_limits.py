@@ -238,3 +238,30 @@ async def test_client_that_stops_reading_the_socket_is_disconnected(start_server
         process.stdin.write("\n" * 60_000)
         await wait_until(lambda: limiter.open_connections == 0)
         conn.abort()
+
+
+@pytest.mark.parametrize("term_type", [None, "xterm"], ids=["no terminal", "terminal"])
+async def test_a_large_script_is_recorded_up_to_the_command_limit(start_server, database, term_type):
+    """Regression: input over MAX_PENDING_INPUT once left only the first command stored."""
+    port = await start_server()
+    script = [f"echo line-{i:05d}-{'x' * 15}" for i in range(3000)]
+    assert len("\n".join(script)) > ssh_session.MAX_PENDING_INPUT
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process(term_type=term_type)
+        process.stdin.write("".join(f"{line}\n" for line in script))
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+
+    assert await logged_commands(database) == script[:ssh_session.MAX_COMMANDS_PER_SESSION]
+
+
+async def test_blank_lines_in_front_do_not_hide_commands(start_server, database):
+    """Their prompts are enough output to get the connection dropped before the commands are reached."""
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process()
+        process.stdin.write("\n" * 50_000 + "whoami\nuname\nexit\nid\n")
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+
+    assert await logged_commands(database) == ["whoami", "uname", "exit"]

@@ -55,23 +55,12 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         else:
             self._buffer += str(data)
         if len(self._buffer) > MAX_PENDING_INPUT:
-            self._drop_overflowing_client()
-            return
+            log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.peer_info["ip"])
+            self.server.disconnect()
+            # What has arrived is still recorded, including a last line that never ended.
+            self._buffer += "\n"
         if "\n" in self._buffer:
             task = asyncio.create_task(self._process_buffer())
-            task.add_done_callback(
-                lambda t: log.error(f"Buffer error: {t.exception()}")
-                if t.exception() else None
-            )
-
-    def _drop_overflowing_client(self):
-        first_line = self._buffer.split("\n", 1)[0]
-        line = sanitize_input(first_line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
-        self._buffer = ""
-        log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.peer_info["ip"])
-        self.server.disconnect()
-        if line:
-            task = asyncio.create_task(self._log_command(line))
             task.add_done_callback(
                 lambda t: log.error(f"Buffer error: {t.exception()}")
                 if t.exception() else None
@@ -83,7 +72,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
                 lines = self._buffer.split("\n")
                 self._buffer = lines.pop()
                 for raw_line in lines:
-                    if self.server.closing:
+                    if self.server.finished:
                         break
                     await self._handle_line(raw_line)
 
@@ -98,7 +87,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
 
         if self.server.command_count > MAX_COMMANDS_PER_SESSION:
             self._write("\r\nSession command limit reached. Goodbye.\r\n")
-            self.server.disconnect()
+            self.server.finish()
             self._chan = None
             return
 
@@ -130,10 +119,11 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         await self._log_command(line)
 
         res = self.shell.handle_line(line)
+        # On a dropped connection the shell is only consulted to notice exit.
 
         if res == "__EXIT__":
             self._write("\r\nlogout\r\n")
-            self.server.disconnect()
+            self.server.finish()
             self._chan = None
             return
 
