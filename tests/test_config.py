@@ -49,7 +49,7 @@ def test_tracked_ip_limit_must_be_positive(load_config):
 def test_connection_limit_defaults(load_config):
     settings = load_config()
 
-    assert (settings["MAX_CONNS_PER_IP"], settings["CONN_RATE_MAX"], settings["CONN_RATE_WINDOW"]) == (10, 30, 60)
+    assert (settings["MAX_CONNS_PER_IP"], settings["CONN_RATE_MAX"], settings["CONN_RATE_WINDOW"]) == (10, 120, 60)
 
 
 def test_per_ip_limits_can_be_turned_off(load_config):

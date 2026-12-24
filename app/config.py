@@ -6,7 +6,7 @@ MAX_CONCURRENT_SESSIONS = int(os.environ.get("HP_MAX_CONNS", "50"))
 MAX_CONNS_PER_IP = int(os.environ.get("HP_MAX_CONNS_PER_IP", "10"))
 if MAX_CONNS_PER_IP < 0:
     raise ValueError(f"HP_MAX_CONNS_PER_IP ({MAX_CONNS_PER_IP}) must not be negative")
-CONN_RATE_MAX = int(os.environ.get("HP_CONN_RATE_MAX", "30"))
+CONN_RATE_MAX = int(os.environ.get("HP_CONN_RATE_MAX", "120"))
 if CONN_RATE_MAX < 0:
     raise ValueError(f"HP_CONN_RATE_MAX ({CONN_RATE_MAX}) must not be negative")
 CONN_RATE_WINDOW = int(os.environ.get("HP_CONN_RATE_WINDOW", "60"))
