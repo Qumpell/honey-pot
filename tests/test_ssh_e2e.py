@@ -15,6 +15,7 @@ from tests.helpers import (
     TIMEOUT,
     USERNAME,
     assert_session_logged,
+    connect_ssh,
 )
 
 PROMPT_END = "$ "
@@ -37,26 +38,11 @@ async def ssh_port(database, auth_manager, grant_on_second_attempt):
     await asyncio.wait_for(server.wait_closed(), TIMEOUT)
 
 
-def connect(port, password):
-    return asyncssh.connect(
-        LOOPBACK,
-        port,
-        username=USERNAME,
-        password=password,
-        preferred_auth="password",
-        # Ignore the developer's own SSH setup.
-        known_hosts=None,
-        client_keys=None,
-        agent_path=None,
-        config=None,
-    )
-
-
 async def test_login_and_command_are_logged(ssh_port, database):
     with pytest.raises(asyncssh.PermissionDenied):
-        await connect(ssh_port, REFUSED_PASSWORD)
+        await connect_ssh(ssh_port, REFUSED_PASSWORD)
 
-    async with connect(ssh_port, GRANTED_PASSWORD) as conn:
+    async with connect_ssh(ssh_port, GRANTED_PASSWORD) as conn:
         process = await conn.create_process(term_type="xterm")
 
         async def read_to_prompt():

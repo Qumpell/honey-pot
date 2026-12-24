@@ -1,5 +1,8 @@
 """Values and checks shared by the SSH and Telnet end-to-end tests."""
+import asyncio
 import json
+
+import asyncssh
 
 LOOPBACK = "127.0.0.1"
 TIMEOUT = 10
@@ -22,3 +25,26 @@ async def assert_session_logged(database, protocol, port):
     assert json.loads(rows[0]["parsed"])["username"] == USERNAME
     assert rows[2]["classification"] == "honeypot_grant"
     assert (rows[3]["raw"], rows[3]["classification"]) == (COMMAND, "reconnaissance")
+
+
+def connect_ssh(port, password=GRANTED_PASSWORD):
+    return asyncssh.connect(
+        LOOPBACK,
+        port,
+        username=USERNAME,
+        password=password,
+        preferred_auth="password",
+        # Ignore the developer's own SSH setup.
+        known_hosts=None,
+        client_keys=None,
+        agent_path=None,
+        config=None,
+    )
+
+
+async def finish_tasks(qualname):
+    """Wait for the server's background tasks that run the given coroutine function."""
+    async with asyncio.timeout(TIMEOUT):
+        while running := [task for task in asyncio.all_tasks()
+                          if getattr(task.get_coro(), "__qualname__", "") == qualname]:
+            await asyncio.wait(running)

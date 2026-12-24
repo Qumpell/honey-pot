@@ -24,6 +24,14 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.auth_activity_detected = False
         self.start_time = time.time()
         self.peer_info = None
+        # Counted for the whole connection, so that a new channel does not start over.
+        self.command_count = 0
+        self.closing = False
+
+    def disconnect(self):
+        """Close the connection and accept no more commands from it."""
+        self.closing = True
+        self.conn.close()
 
     def connection_made(self, conn):
         log.debug("[SSH] connection_made() called")
@@ -187,7 +195,7 @@ class HoneySSHServer(asyncssh.SSHServer):
 
     def session_requested(self):
         log.info("[SSH] Shell session requested")
-        return HoneySSHSession(self.conn, auth_manager=self.auth_manager)
+        return HoneySSHSession(self.conn, auth_manager=self.auth_manager, server=self)
 
     def connection_lost(self, exc):
         log.info(f"[SSH] connection_lost() called with exc={exc}")

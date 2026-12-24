@@ -11,10 +11,10 @@ from app.utils import now_iso, log, sanitize_input, EventType, UNKNOWN, Supporte
 
 
 class HoneySSHSession(asyncssh.SSHServerSession):
-    def __init__(self, conn, auth_manager:AuthManager):
+    def __init__(self, conn, auth_manager:AuthManager, server):
         self.conn = conn
+        self.server = server
         self._chan = None
-        self._cmd_count = 0
         self._idle_task = None
         self._buffer = ""
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
@@ -73,6 +73,8 @@ class HoneySSHSession(asyncssh.SSHServerSession):
                 lines = self._buffer.split("\n")
                 self._buffer = lines.pop()
                 for raw_line in lines:
+                    if self.server.closing:
+                        break
                     await self._handle_line(raw_line)
 
     async def _handle_line(self, raw_line: str):
@@ -81,15 +83,13 @@ class HoneySSHSession(asyncssh.SSHServerSession):
             self._write(self._prompt)
             return
 
-        self._cmd_count += 1
-        log.info(f"[SSH] Command received (len={len(line)} count={self._cmd_count})")
+        self.server.command_count += 1
+        log.info(f"[SSH] Command received (len={len(line)} count={self.server.command_count})")
 
-        if self._cmd_count > MAX_COMMANDS_PER_SESSION:
+        if self.server.command_count > MAX_COMMANDS_PER_SESSION:
             self._write("\r\nSession command limit reached. Goodbye.\r\n")
-            if self.conn:
-                self.conn.close()
+            self.server.disconnect()
             self._chan = None
-            self._cmd_count = 0
             return
 
         if self.shell:
@@ -119,10 +119,8 @@ class HoneySSHSession(asyncssh.SSHServerSession):
 
         if res == "__EXIT__":
             self._write("\r\nlogout\r\n")
-            if self.conn:
-                self.conn.close()
+            self.server.disconnect()
             self._chan = None
-            self._cmd_count = 0
             return
 
         if res:
