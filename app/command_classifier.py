@@ -1,7 +1,6 @@
 """Tag a command line with what it tries to do. The line is only read, never run."""
 import re
-import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.utils import Classification, find_command_exploit
 
@@ -57,7 +56,18 @@ _BUSYBOX_APPLETS = _SHELLS | _DOWNLOADERS | _RECON_COMMANDS | set(_WRAPPERS) | {
 
 _KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{", "}"}
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=")
-_PUNCTUATION = ";|&()<>`"
+# A word keeps its quotes here. A quote that is never closed matches on its own.
+_TOKEN_RE = re.compile(
+    r"""(?P<punct>[;|&()<>`]+)"""
+    r"""|(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.?|[^\s;|&()<>`'"\\])+)"""
+    r"""|(?P<quote>['"])"""
+)
+_PLAIN_TOKEN_RE = re.compile(r"(?P<punct>[;|&()<>`]+)|(?P<word>[^\s;|&()<>`]+)")
+_QUOTING_RE = re.compile(r"""'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)""")
+# $(...) and `...`, with one level of parentheses inside.
+_SUBSTITUTION_RE = re.compile(r"\$\(((?:[^()]|\([^()]*\))*)\)|`([^`]*)`")
+# A program name with one of these is only known once the shell has run: variables, $(...) and wildcards.
+_HIDDEN_NAME_CHARS = "$*?"
 # How deep "sh -c" and eval are followed. Each level is another pass over attacker input.
 _MAX_NESTING = 4
 
@@ -78,67 +88,150 @@ class CommandVerdict:
         return {"severity": self.severity, "tags": [tag.value for tag in self.tags]}
 
 
+@dataclass
+class _Command:
+    piped: bool = False  # the previous command is piped into this one
+    words: list[str] = field(default_factory=list)
+    spans: list[tuple[int, int]] = field(default_factory=list)  # where each word is in the line
+    redirects: list[str] = field(default_factory=list)
+    substitutions: list[str] = field(default_factory=list)  # commands inside double quotes
+    here_text: str | None = None  # given to standard input with << or <<<
+    writes: bool = False  # output is redirected
+    hidden: bool = False  # the program is whatever a backtick substitution prints
+
+
 def classify_command(line: str) -> CommandVerdict:
-    lowered = line.lower()
-    found = _tag_commands(line, 0)
-
-    # These mean the same wherever they appear in the line.
-    if any(prefix in lowered for prefix in _URL_PREFIXES):
-        found.add(Classification.MALWARE_DOWNLOAD)
-    if any(marker in lowered for marker in _MINER_MARKERS):
-        found.add(Classification.CRITICAL_ACTIVITY)
-    if find_command_exploit(line):
-        found.add(Classification.EXPLOIT_ATTEMPT)
-
+    found = _scan(line, 0)
     tags = tuple(tag for tag in _SEVERITIES if tag in found)
     return CommandVerdict(tags or (Classification.COMMAND_EXEC,))
 
 
-def _tag_commands(line: str, depth: int) -> set[Classification]:
+def _scan(line: str, depth: int) -> set[Classification]:
+    commands, comment_start = _split_commands(line)
     found: set[Classification] = set()
+    unused = [(comment_start, len(line))]  # parts of the line that have no effect
     printed = ""  # what the previous command writes, in case it is piped into a shell
-    for words, redirects, piped in _split_commands(line):
+
+    for command, following in zip(commands, commands[1:] + [_Command()]):
+        if command.hidden:
+            found.add(Classification.CRITICAL_ACTIVITY)
+        scripts = list(command.substitutions)
+        fed = command.piped or command.here_text is not None
         output = ""
-        for name, args in _command_chain(words):
-            found |= _tag_command(name, args, redirects)
-            script = _nested_script(name, args)
-            if piped and name in _SHELLS and all(arg.startswith("-") for arg in args):
-                script = printed
-            if script and depth < _MAX_NESTING:
-                found |= _tag_commands(script, depth + 1)
+        chain = list(_command_chain(command.words))
+
+        for position, (program, args) in enumerate(chain):
+            name = _basename(program)
+            last = position == len(chain) - 1
             if name in ("echo", "printf"):
                 output = " ".join(_skip_options(args, set()))
+
+            # What is only printed or searched for, and goes nowhere, is not something the command does.
+            if last and not (following.piped or command.writes):
+                text = _text_arguments(name, args)
+                offset = len(command.words) - len(args)
+                unused += [command.spans[offset + index] for index in text]
+                args = [arg for index, arg in enumerate(args) if index not in text]
+
+            # A wrapper's arguments are the next command in the chain, apart from what find searches.
+            files = command.redirects + (args if last or name == "find" else [])
+            found |= _tag_command(name, args, files)
+            if any(char in program for char in _HIDDEN_NAME_CHARS):
+                found.add(Classification.CRITICAL_ACTIVITY)
+
+            scripts.append(_nested_script(name, args))
+            if fed and _runs_standard_input(name, args):
+                found.add(Classification.CRITICAL_ACTIVITY)
+                if name in _SHELLS:
+                    scripts.append(printed if command.here_text is None else command.here_text)
+
+        if depth < _MAX_NESTING:
+            for script in filter(None, scripts):
+                found |= _scan(script, depth + 1)
         printed = output
+
+    # These mean the same wherever they take effect.
+    effective = _blank(line, unused)
+    lowered = effective.lower()
+    if any(prefix in lowered for prefix in _URL_PREFIXES):
+        found.add(Classification.MALWARE_DOWNLOAD)
+    if any(marker in lowered for marker in _MINER_MARKERS):
+        found.add(Classification.CRITICAL_ACTIVITY)
+    if find_command_exploit(effective):
+        found.add(Classification.EXPLOIT_ATTEMPT)
     return found
 
 
-def _split_commands(line: str) -> list[tuple[list[str], list[str], bool]]:
-    """Split chains, pipes and substitutions, keeping quoted text whole.
+def _blank(line: str, spans: list[tuple[int, int]]) -> str:
+    chars = list(line)
+    for start, end in spans:
+        chars[start:end] = " " * (end - start)
+    return "".join(chars)
 
-    Each command is (words, redirect targets, whether the previous command is piped into it).
-    """
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=_PUNCTUATION)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        # An unclosed quote: split without regard to quoting.
-        tokens = re.findall(r"[;|&()<>`]+|[^\s;|&()<>`]+", line)
 
-    commands: list[tuple[list[str], list[str], bool]] = [([], [], False)]
-    redirected = False
+def _tokenize(line: str) -> tuple[list[re.Match], int]:
+    """Return the tokens of the line and where its comment starts."""
+    tokens: list[re.Match] = []
+    for token in _TOKEN_RE.finditer(line):
+        if token.lastgroup == "quote":
+            # An unclosed quote: split without regard to quoting.
+            return list(_PLAIN_TOKEN_RE.finditer(line)), len(line)
+        if token.lastgroup == "word" and token.group().startswith("#"):
+            return tokens, token.start()
+        tokens.append(token)
+    return tokens, len(line)
+
+
+def _unquote(word: str) -> tuple[str, list[str]]:
+    """Return the word as the program receives it, and the commands substituted inside double quotes."""
+    substitutions: list[str] = []
+
+    def plain(match: re.Match) -> str:
+        single, double, escaped = match.groups()
+        if double is None:
+            return escaped if single is None else single
+        unescaped = re.sub(r"\\.", "", double)
+        substitutions.extend(first or second for first, second in _SUBSTITUTION_RE.findall(unescaped))
+        return re.sub(r"""\\(["\\$`])""", r"\1", double)
+
+    return _QUOTING_RE.sub(plain, word), substitutions
+
+
+def _split_commands(line: str) -> tuple[list[_Command], int]:
+    """Split chains, pipes and substitutions, keeping quoted text whole."""
+    tokens, comment_start = _tokenize(line)
+    commands = [_Command()]
+    redirect = ""
+    backticks = 0
     for token in tokens:
-        words, redirects, _ = commands[-1]
-        if token and all(char in _PUNCTUATION for char in token):
+        command = commands[-1]
+        text = token.group()
+        if token.lastgroup == "punct":
             # ">&" and "&>" redirect; any other run of punctuation starts a new command.
-            redirected = ("<" in token or ">" in token) and not any(char in ";(`" for char in token)
-            if not redirected:
-                commands.append(([], [], token in ("|", "|&")))
+            if ("<" in text or ">" in text) and not any(char in ";(`" for char in text):
+                redirect = text
+                command.writes = command.writes or ">" in text
+                continue
+            redirect = ""
+            if "`" in text:
+                if backticks % 2 == 0 and (not command.words or any(char in ";|&(" for char in text)):
+                    command.hidden = True
+                backticks += text.count("`")
+            piped = text == "|&" or (text.endswith("|") and not text.endswith("||"))
+            commands.append(_Command(piped=piped))
+            continue
+
+        word, substitutions = _unquote(text)
+        command.substitutions += substitutions
+        if redirect.startswith("<<"):
+            command.here_text = word if redirect == "<<<" else ""
+        elif redirect:
+            command.redirects.append(word)
         else:
-            (redirects if redirected else words).append(token)
-            redirected = False
-    return commands
+            command.words.append(word)
+            command.spans.append(token.span())
+        redirect = ""
+    return commands, comment_start
 
 
 def _basename(word: str) -> str:
@@ -146,14 +239,14 @@ def _basename(word: str) -> str:
 
 
 def _command_chain(words: list[str]):
-    """Yield (name, arguments) for a command and for each command it is asked to run."""
+    """Yield (program, arguments) for a command and for each command it is asked to run."""
     while words:
         if words[0] in _KEYWORDS or _ASSIGNMENT_RE.match(words[0]):
             words = words[1:]
             continue
 
         name, args = _basename(words[0]), words[1:]
-        yield name, args
+        yield words[0], args
 
         if name == "command" and ("-v" in args or "-V" in args):
             return  # only looks the name up
@@ -197,21 +290,45 @@ def _nested_script(name: str, args: list[str]) -> str:
     return ""
 
 
-def _tag_command(name: str, args: list[str], redirects: list[str]) -> set[Classification]:
+def _runs_standard_input(name: str, args: list[str]) -> bool:
+    """Whether a shell or interpreter started like this takes its program from standard input."""
+    if name in _SHELLS:
+        if "-s" in args:
+            return True
+    elif not _INTERPRETER_RE.fullmatch(name):
+        return False
+    # A script file, or code given with -c, -e or -m, would be an argument that is not an option.
+    return all(arg.startswith("-") for arg in args)
+
+
+def _text_arguments(name: str, args: list[str]) -> set[int]:
+    """Positions of the arguments that are text to print or to search for."""
+    if name in ("echo", "printf"):
+        return set(range(len(args)))
+    if name not in ("grep", "egrep", "fgrep") or any(_takes_next(arg, {"-f"}) for arg in args):
+        return set()
+    patterns = {index + 1 for index, arg in enumerate(args[:-1]) if _takes_next(arg, {"-e"})}
+    if patterns:
+        return patterns
+    first = len(args) - len(_skip_options(args, {"-m", "-A", "-B", "-C", "-d", "-D"}))
+    return {first} if first < len(args) else set()
+
+
+def _tag_command(name: str, args: list[str], files: list[str]) -> set[Classification]:
     found = set()
     if name in _DOWNLOADERS:
         found.add(Classification.MALWARE_DOWNLOAD)
-    if name in _RECON_COMMANDS or any(file in word for word in args + redirects for file in _RECON_FILES):
+    if name in _RECON_COMMANDS or any(file in word for word in files for file in _RECON_FILES):
         found.add(Classification.RECONNAISSANCE)
     if name == "busybox" and not (args and _basename(args[0]) in _BUSYBOX_APPLETS):
         found.add(Classification.RECONNAISSANCE)
-    if _is_critical(name, args, redirects):
+    if _is_critical(name, args, files):
         found.add(Classification.CRITICAL_ACTIVITY)
     return found
 
 
-def _is_critical(name: str, args: list[str], redirects: list[str]) -> bool:
-    if name == "nohup" or any("/dev/tcp/" in word for word in args + redirects):
+def _is_critical(name: str, args: list[str], files: list[str]) -> bool:
+    if name == "nohup" or any("/dev/tcp/" in word for word in files):
         return True
     if name == "rm":
         return _is_destructive_rm(args)
