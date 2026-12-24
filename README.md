@@ -132,6 +132,12 @@ SSH and Telnet are looked at together. An event that matches a rule lists it und
 - The state is kept in memory, is limited in size and is lost on restart. Spraying is missed if one IP uses 100 or more other passwords between two uses of the same one.
 - Rows of one connection share a `session_id`. Scan rows cover many connections and have none.
 
+### Memory use in the worst case
+
+With every detection table filled to its limit and default settings, the detection state takes about **126 MiB**, a quarter of the container's 512 MB limit. With `HP_MAX_TRACKED_IPS=1000` it takes about 12 MiB.
+
+These figures were measured with Python's `tracemalloc` (Python 3.12) by filling the tables directly. They cover the detection state only, not the rest of the application, and grow if the detection thresholds are raised far above their defaults.
+
 ## Database Location
 
 The SQLite database is stored at honeypot.db (relative to the project root or container's `/app/data`). It contains two main tables:
