@@ -120,6 +120,10 @@ def _find_pattern(patterns, *values: str) -> str | None:
     return None
 
 
+def find_command_exploit(line: str) -> str | None:
+    return _find_pattern(_EXPLOIT_PATTERNS, line)
+
+
 def _is_exploit_login(username: str, *secrets: str) -> bool:
     name = _find_pattern(_EXPLOIT_PATTERNS + _LOGIN_ONLY_PATTERNS, username, *secrets)
     if name:
@@ -150,38 +154,3 @@ def classify_pubkey_attempt(username, unique_user_count) -> Classification:
         return Classification.CREDENTIAL_STUFFING
 
     return Classification.PUBKEY_GUESS
-
-
-def classify_command(line: str) -> Classification:
-    line = line.strip().lower()
-    parts = set(line.split())
-    if not parts:
-        return Classification.COMMAND_EXEC
-
-    malware_tools = {"wget", "curl", "tftp", "ftpget", "scp", "sftp", "busybox"}
-    if (parts & malware_tools) or any(p in line for p in ("http://", "https://", "ftp://")):
-        return Classification.MALWARE_DOWNLOAD
-
-    recon_cmds = {"uname", "id", "whoami", "ifconfig", "ip", "df", "free", "lsb_release", "netstat", "ps"}
-    recon_files = {"/etc/shadow", "/etc/passwd", "/etc/issue", "/proc/cpuinfo", "/proc/mounts"}
-    if (parts & recon_cmds) or any(f in line for f in recon_files):
-        return Classification.RECONNAISSANCE
-
-    if (
-            any(p in line for p in ("bash -i", "nc -e", "/dev/tcp/")) or
-            ("python" in parts and any(x in line for x in ("socket", "http", "exec", "subprocess"))) or
-            ("perl" in parts and "-e" in parts) or
-            ("php" in parts and "-r" in parts)
-    ):
-        return Classification.CRITICAL_ACTIVITY
-
-    if "rm" in parts and "-f" in line and ("-r" in line or "/" in line):
-        return Classification.CRITICAL_ACTIVITY
-
-    if "chmod" in parts and any(x in line for x in ("+x", "777", "755")):
-        return Classification.CRITICAL_ACTIVITY
-
-    if "nohup" in parts or any(x in line for x in ("mine.sh", "cryptonight", "xmrig")):
-        return Classification.CRITICAL_ACTIVITY
-
-    return Classification.COMMAND_EXEC
