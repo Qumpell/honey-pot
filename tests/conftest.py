@@ -16,6 +16,9 @@ os.environ["HP_SSH_HOST_KEY"] = os.path.join(_TMP, "ssh_host_key")
 from app import auth_manager as auth_manager_module  # noqa: E402
 from app import db  # noqa: E402
 
+# Gives failed asserts in the shared helpers the same detail as asserts in test files.
+pytest.register_assert_rewrite("tests.helpers")
+
 
 def pytest_sessionfinish():
     shutil.rmtree(_TMP, ignore_errors=True)

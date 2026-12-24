@@ -1,17 +1,28 @@
 import asyncio
-import json
 
 import pytest
 
 from app.telnet.telnet_server import HoneyTelnetServer
+from tests.helpers import (
+    COMMAND,
+    EXIT_COMMAND,
+    GRANTED_PASSWORD,
+    LOOPBACK,
+    REFUSED_PASSWORD,
+    TIMEOUT,
+    USERNAME,
+    assert_session_logged,
+)
 
-TIMEOUT = 10
+LOGIN_PROMPT = b"login: "
+PASSWORD_PROMPT = b"Password: "
+PROMPT_END = b"$ "
 
 
 @pytest.fixture
 async def telnet_server(database, auth_manager, grant_on_second_attempt):
     server = HoneyTelnetServer(auth_manager=auth_manager)
-    await server.start(host="127.0.0.1", port=0)
+    await server.start(host=LOOPBACK, port=0)
     yield server
     await server.stop()
     # A session may still be logging; let it finish before the database closes.
@@ -22,41 +33,34 @@ async def telnet_server(database, auth_manager, grant_on_second_attempt):
 
 async def test_login_and_command_are_logged(telnet_server, database):
     port = telnet_server.server.sockets[0].getsockname()[1]
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    reader, writer = await asyncio.open_connection(LOOPBACK, port)
 
-    async def expect(marker):
+    async def read_to(marker):
         return await asyncio.wait_for(reader.readuntil(marker), TIMEOUT)
 
     async def send(line):
-        writer.write(line + b"\r\n")
+        writer.write(f"{line}\r\n".encode())
         await writer.drain()
 
+    async def log_in(password):
+        await send(USERNAME)
+        await read_to(PASSWORD_PROMPT)
+        await send(password)
+
     try:
-        await expect(b"login: ")
-        await send(b"admin")
-        await expect(b"Password: ")
-        await send(b"first-guess")
-        assert b"Login incorrect" in await expect(b"login: ")
+        await read_to(LOGIN_PROMPT)
+        await log_in(REFUSED_PASSWORD)
+        assert b"Login incorrect" in await read_to(LOGIN_PROMPT)
 
-        await send(b"admin")
-        await expect(b"Password: ")
-        await send(b"second-guess")
-        assert b"Welcome to Ubuntu" in await expect(b"$ ")
+        await log_in(GRANTED_PASSWORD)
+        assert b"Welcome to Ubuntu" in await read_to(PROMPT_END)
 
-        await send(b"whoami")
-        assert b"admin" in (await expect(b"$ ")).splitlines()
+        await send(COMMAND)
+        assert USERNAME.encode() in (await read_to(PROMPT_END)).splitlines()
 
-        await send(b"exit")
+        await send(EXIT_COMMAND)
         assert b"logout" in await asyncio.wait_for(reader.read(), TIMEOUT)
     finally:
         writer.close()
 
-    rows = list(reversed(await database.query_recent_logs()))
-    assert [row["event_type"] for row in rows] == [
-        "auth_attempt", "auth_attempt", "auth_granted", "command", "command",
-    ]
-    for row in rows:
-        assert (row["protocol"], row["src_ip"], row["dst_port"]) == ("telnet", "127.0.0.1", port)
-    assert json.loads(rows[0]["parsed"])["username"] == "admin"
-    assert rows[2]["classification"] == "honeypot_grant"
-    assert (rows[3]["raw"], rows[3]["classification"]) == ("whoami", "reconnaissance")
+    await assert_session_logged(database, "telnet", port)
