@@ -99,8 +99,8 @@ You can configure the honeypot using environment variables defined in .env or vi
 
 - `HP_SSH_HOST_KEY`: Path to SSH host key (default: ssh_host_key).
 - `HP_MAX_CONNS`: Maximum concurrent connections per protocol (default: 50).
-- `HP_MAX_CONNS_PER_IP`: Maximum concurrent connections from one IP per protocol; 0 turns the limit off (default: 10).
-- `HP_CONN_RATE_MAX`: Connections accepted from one IP per protocol within the rate window; 0 turns the limit off (default: 120).
+- `HP_MAX_CONNS_PER_IP`: Maximum concurrent connections from one IP, SSH and Telnet together; 0 turns the limit off (default: 10).
+- `HP_CONN_RATE_MAX`: Connections accepted from one IP within the rate window, SSH and Telnet together; 0 turns the limit off (default: 120).
 - `HP_CONN_RATE_WINDOW`: Length of the rate window in seconds (default: 60).
 - `HP_MAX_CMDS`: Maximum commands per connection (default: 50).
 - `HP_MAX_CMD_LEN`: Maximum command length (default: 256).
@@ -108,7 +108,13 @@ You can configure the honeypot using environment variables defined in .env or vi
 - `HP_MAX_SESSION_DURATION`: Seconds after which a connection is closed even if it is active (default: 600).
 - `HP_BRUTE_MIN/MAX`: Minimum/maximum attempts before granting access (default: 3/7).
 - `HP_AUTH_RETENTION`: Seconds an IP's login attempts and access grant are remembered (default: 3600).
-- `HP_MAX_TRACKED_IPS`: Maximum source IPs kept in memory per protocol; when full, the IP unseen longest is forgotten (default: 10000).
+- `HP_MAX_TRACKED_IPS`: Maximum source IPs kept in each in-memory table; when full, the IP unseen longest is forgotten (default: 10000).
+- `HP_DETECT_BRUTE_ATTEMPTS`, `HP_DETECT_BRUTE_WINDOW`: Password attempts from one IP, within so many seconds, that count as brute force (default: 5 in 60).
+- `HP_DETECT_SPRAY_USERS`: Usernames tried with one password by one IP that count as password spraying (default: 5).
+- `HP_DETECT_SWEEP_USERS`: Usernames tried by one IP that count as a username sweep (default: 4).
+- `HP_DETECT_DISTRIBUTED_IPS`: IPs trying one username that count as a distributed attempt (default: 5).
+- `HP_DETECT_WINDOW`: Window in seconds of the spraying, sweep and distributed rules (default: 600).
+- `HP_DETECT_SEQUENCE_COMMANDS`, `HP_DETECT_SEQUENCE_IPS`, `HP_DETECT_SEQUENCE_WINDOW`: How many opening commands, run by how many IPs within how many seconds, count as a repeated sequence (default: 3, 2, 3600).
 - `HP_DB_PATH`: Database file path (default: honeypot.db).
 - `GRAFANA_PASSWORD`: Password to grafana.
 
@@ -117,6 +123,20 @@ A refused connection is closed without a message and is not stored in the databa
 When testing locally, all clients may appear to share one IP address. Set `HP_MAX_CONNS_PER_IP=0` and `HP_CONN_RATE_MAX=0` to turn the per-IP limits off.
 
 These limits stop one client from taking over the honeypot. They do not protect against an attack from many addresses.
+
+## Detection
+
+SSH and Telnet are looked at together. An event that matches a rule lists it under `detections` in its `details` column: `brute_force_rate`, `password_spraying`, `username_sweep`, `distributed_attempts` or `repeated_command_sequence`. A login matching `username_sweep` is also classified as that, unless it looks like an exploit.
+
+- Only login and command rows are tagged, from the event that reaches the threshold on. The ones before it are not, so count each rule once per IP rather than counting rows.
+- The state is kept in memory, is limited in size and is lost on restart. Spraying is missed if one IP uses 100 or more other passwords between two uses of the same one.
+- Rows of one connection share a `session_id`. Scan rows cover many connections and have none.
+
+### Memory use in the worst case
+
+With every detection table filled to its limit and default settings, the detection state takes about **126 MiB**, a quarter of the container's 512 MB limit. With `HP_MAX_TRACKED_IPS=1000` it takes about 12 MiB.
+
+These figures were measured with Python's `tracemalloc` (Python 3.12) by filling the tables directly. They cover the detection state only, not the rest of the application, and grow if the detection thresholds are raised far above their defaults.
 
 ## Database Location
 

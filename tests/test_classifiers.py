@@ -8,7 +8,7 @@ from app.utils import Classification, classify_attempt
 
 def slow_attempt(username, password):
     """Classify an attempt made long after connecting by a client that tried one username."""
-    return classify_attempt(username, password, time.time() - 60, unique_user_count=1)
+    return classify_attempt(username, password, time.time() - 60, username_sweep=False)
 
 
 @pytest.mark.parametrize("password", [

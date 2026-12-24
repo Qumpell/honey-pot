@@ -245,9 +245,9 @@ async def test_telnet_refuses_a_login_whose_own_attempt_was_not_granted(
     monkeypatch.setattr("app.auth_manager.BRUTE_MAX", 2)
     register_attempt = auth_manager.register_attempt
 
-    async def overtaken(ip, username):
-        result = await register_attempt(ip, username)
-        await register_attempt(ip, username)
+    async def overtaken(ip):
+        result = await register_attempt(ip)
+        await register_attempt(ip)
         return result
 
     monkeypatch.setattr(auth_manager, "register_attempt", overtaken)

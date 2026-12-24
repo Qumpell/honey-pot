@@ -28,6 +28,27 @@ MAX_TRACKED_IPS = int(os.environ.get("HP_MAX_TRACKED_IPS", "10000"))
 if MAX_TRACKED_IPS < 1:
     raise ValueError(f"HP_MAX_TRACKED_IPS ({MAX_TRACKED_IPS}) must be at least 1")
 
+
+
+def _at_least_one(name: str, default: int) -> int:
+    value = int(os.environ.get(name, default))
+    if value < 1:
+        raise ValueError(f"{name} ({value}) must be at least 1")
+    return value
+
+
+# Detection over both protocols (app/detection.py): thresholds, and windows in seconds.
+DETECT_BRUTE_ATTEMPTS = _at_least_one("HP_DETECT_BRUTE_ATTEMPTS", 5)
+DETECT_BRUTE_WINDOW = _at_least_one("HP_DETECT_BRUTE_WINDOW", 60)
+DETECT_SPRAY_USERS = _at_least_one("HP_DETECT_SPRAY_USERS", 5)
+DETECT_SWEEP_USERS = _at_least_one("HP_DETECT_SWEEP_USERS", 4)
+DETECT_DISTRIBUTED_IPS = _at_least_one("HP_DETECT_DISTRIBUTED_IPS", 5)
+# The window of the three rules above.
+DETECT_WINDOW = _at_least_one("HP_DETECT_WINDOW", 600)
+DETECT_SEQUENCE_COMMANDS = _at_least_one("HP_DETECT_SEQUENCE_COMMANDS", 3)
+DETECT_SEQUENCE_IPS = _at_least_one("HP_DETECT_SEQUENCE_IPS", 2)
+DETECT_SEQUENCE_WINDOW = _at_least_one("HP_DETECT_SEQUENCE_WINDOW", 3600)
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("HP_DB_PATH", os.path.join(BASE_DIR, "..", "data", "honeypot.db"))
 # DB_PATH = os.environ.get("HP_DB_PATH", "/app/data/honeypot.db")

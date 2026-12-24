@@ -6,7 +6,7 @@ from prometheus_client import Gauge
 import aiosqlite
 
 from app.config import SCHEMA_FILE, DB_PATH
-from app.utils import Classification, EventType, SupportedProtocols
+from app.utils import Event
 
 PROM_SESSION_GAUGE = Gauge('honeypot_active_sessions', 'Current active sessions', ['protocol'])
 
@@ -16,6 +16,17 @@ SQLITE_PRAGMAS = [
     ("foreign_keys", "ON"),
     ("busy_timeout", "5000"), 
 ]
+
+async def _migrate(conn: aiosqlite.Connection):
+    """Bring a database made by an earlier version up to date. Older rows keep NULL in new columns."""
+    # CREATE TABLE IF NOT EXISTS leaves an existing table as it is.
+    async with conn.execute("PRAGMA table_info(logs)") as cursor:
+        columns = {row[1] for row in await cursor.fetchall()}
+    if "session_id" not in columns:
+        await conn.execute("ALTER TABLE logs ADD COLUMN session_id TEXT")
+    # Not in the schema file, which runs before the column has been added.
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_session ON logs (session_id)")
+
 
 async def _apply_pragmas(conn: aiosqlite.Connection):
     for k, v in SQLITE_PRAGMAS:
@@ -29,15 +40,29 @@ class Database:
         self.path = path
         self._conn: Optional[aiosqlite.Connection] = None
         self._lock = asyncio.Lock()
+        # Held while the connection is made or closed. Not _lock, which the writes hold.
+        self._open_lock = asyncio.Lock()
 
     async def open(self):
+        async with self._open_lock:
+            if self._conn is None:
+                self._conn = await self._connect()
+            return self._conn
+
+    async def _connect(self) -> aiosqlite.Connection:
         db_path = self.path
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
 
-        if self._conn is not None:
-            return self._conn
-
         conn = await aiosqlite.connect(db_path, timeout=5.0)
+        try:
+            await self._set_up(conn)
+        except BaseException:
+            # An open connection would keep the process from exiting.
+            await conn.close()
+            raise
+        return conn
+
+    async def _set_up(self, conn: aiosqlite.Connection):
         await _apply_pragmas(conn)
 
         schema_path = SCHEMA_FILE
@@ -61,7 +86,8 @@ class Database:
                 classification TEXT,
                 confidence REAL,
                 details TEXT,
-                headers TEXT
+                headers TEXT,
+                session_id TEXT
             );
             CREATE TABLE IF NOT EXISTS daily_summary (
                 day TEXT PRIMARY KEY,
@@ -71,47 +97,35 @@ class Database:
                 last_seen TEXT
             );
             """)
+        await _migrate(conn)
         await conn.commit()
-        self._conn = conn
-        return self._conn
 
     async def close(self):
-        if self._conn:
-            try:
-                await self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
+        # Waits for an open in progress, which would otherwise leave its connection behind.
+        async with self._open_lock:
+            if self._conn:
+                try:
+                    await self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
-    async def log_event(self, timestamp: str,
-                              src_ip: str,
-                              src_port: int,
-                              dst_port: int,
-                              protocol: SupportedProtocols,
-                              event_type: EventType,
-                              raw: str,
-                              parsed: str = "",
-                              classification: Classification = Classification.UNKNOWN,
-                              confidence: float = 0.0,
-                              details: str = "{}",
-                              headers: str = "{}") -> int:
-
-        classification_str = classification.value
-        protocol_str = protocol.value
-        event_type_str = event_type.value
+    async def log_event(self, event: Event) -> int:
         if self._conn is None:
             await self.open()
 
+        timestamp = event.timestamp
         day = timestamp.split("T")[0] if "T" in timestamp else timestamp[:10]
         async with self._lock:
             cursor = await self._conn.execute("""
                 INSERT INTO logs
                 (timestamp, day, src_ip, src_port, dst_port, protocol, event_type,
-                 raw, parsed, classification, confidence, details, headers)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 raw, parsed, classification, confidence, details, headers, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                timestamp, day, src_ip, src_port, dst_port, protocol_str, event_type_str,
-                raw, parsed, classification_str, confidence, details, headers
+                timestamp, day, event.src_ip, event.src_port, event.dst_port, event.protocol.value,
+                event.event_type.value, event.raw, event.parsed, event.classification.value, event.confidence,
+                event.details, event.headers, event.session_id
             ))
             await self._conn.commit()
             assert cursor.lastrowid is not None  # an INSERT always sets it
@@ -158,7 +172,7 @@ class Database:
         async with self._lock:
             cur = await self._conn.execute("""
                 SELECT id, timestamp, day, src_ip, src_port, dst_port, protocol,
-                       event_type, raw, parsed, classification, confidence, details, headers
+                       event_type, raw, parsed, classification, confidence, details, headers, session_id
                 FROM logs
                 ORDER BY id DESC
                 LIMIT ?

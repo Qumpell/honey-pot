@@ -19,10 +19,10 @@ def clock(monkeypatch):
 
 
 async def test_access_is_granted_on_reaching_the_threshold(auth_manager, grant_on_second_attempt):
-    assert await auth_manager.register_attempt(IP, "root") == (False, 1, 2)
+    assert await auth_manager.register_attempt(IP) == (False, 1, 2)
     assert not auth_manager.is_granted(IP)
 
-    assert await auth_manager.register_attempt(IP, "root") == (True, 2, 2)
+    assert await auth_manager.register_attempt(IP) == (True, 2, 2)
     assert auth_manager.is_granted(IP)
     assert not auth_manager.is_granted(OTHER_IP)
 
@@ -30,36 +30,26 @@ async def test_access_is_granted_on_reaching_the_threshold(auth_manager, grant_o
 async def test_threshold_is_in_range_and_fixed_per_ip(auth_manager):
     for i in range(20):
         ip = f"198.51.100.{i}"
-        _, _, first = await auth_manager.register_attempt(ip, "root")
-        _, _, second = await auth_manager.register_attempt(ip, "root")
+        _, _, first = await auth_manager.register_attempt(ip)
+        _, _, second = await auth_manager.register_attempt(ip)
 
         assert auth_manager_module.BRUTE_MIN <= first <= auth_manager_module.BRUTE_MAX
         assert second == first
-
-
-async def test_distinct_usernames_are_counted_per_ip(auth_manager):
-    for username in ("root", "root", "admin", ""):
-        await auth_manager.register_attempt(IP, username)
-
-    assert auth_manager.get_user_count(IP) == 2
-    assert auth_manager.get_user_count(OTHER_IP) == 0
 
 
 async def test_cleanup_forgets_only_expired_ips(
         auth_manager, grant_on_second_attempt, clock, monkeypatch):
     monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
     for _ in range(2):
-        await auth_manager.register_attempt(IP, "root")
+        await auth_manager.register_attempt(IP)
 
     clock.now += 60
-    await auth_manager.register_attempt(OTHER_IP, "admin")
+    await auth_manager.register_attempt(OTHER_IP)
     clock.now += 60
     await auth_manager.cleanup_old_data()
 
     assert not auth_manager.is_granted(IP)
-    assert auth_manager.get_user_count(IP) == 0
-    assert auth_manager.get_user_count(OTHER_IP) == 1
-    assert await auth_manager.register_attempt(IP, "root") == (False, 1, 2)
+    assert await auth_manager.register_attempt(IP) == (False, 1, 2)
 
 
 async def test_scan_is_aggressive_from_the_seventh_connection_in_ten_seconds(auth_manager, clock):
@@ -70,6 +60,43 @@ async def test_scan_is_aggressive_from_the_seventh_connection_in_ten_seconds(aut
 
     clock.now += 11
     assert not await auth_manager.check_aggressive_scan(IP)
+
+
+@pytest.fixture
+async def sharing_managers():
+    """One for each protocol, as main() makes them."""
+    history: dict[str, list[float]] = {}
+    managers = [auth_manager_module.AuthManager(history) for _ in range(2)]
+    yield managers
+    for manager in managers:
+        await manager.close_cleaning_task()
+
+
+async def test_a_burst_split_over_both_protocols_is_aggressive(sharing_managers, clock):
+    ssh, telnet = sharing_managers
+
+    for manager in (ssh, telnet, ssh, telnet, ssh, telnet):
+        assert not (await manager.count_scan(IP)).aggressive
+    window = await ssh.count_scan(IP)
+
+    assert window.aggressive
+    # The rows stay apart.
+    assert (window.connections, (await telnet.count_scan(IP)).connections) == (4, 4)
+
+
+async def test_forgetting_an_ip_keeps_what_the_other_protocol_saw_since(sharing_managers, clock, monkeypatch):
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
+    ssh, telnet = sharing_managers
+    await ssh.check_aggressive_scan(IP)
+    clock.now += 101
+    await telnet.check_aggressive_scan(IP)
+
+    await ssh.cleanup_old_data()
+    assert len(ssh._conn_history[IP]) == 2
+
+    clock.now += 101
+    await telnet.cleanup_old_data()
+    assert IP not in telnet._conn_history
 
 
 async def test_close_stops_the_cleanup_task(auth_manager):
@@ -83,7 +110,6 @@ def tracked_ips(manager):
     return set().union(
         manager._attempts,
         manager._thresholds,
-        manager._tried_users,
         manager._granted,
         manager._last_seen,
         manager._conn_history,
@@ -119,7 +145,7 @@ async def test_a_connection_without_auth_restarts_the_retention_period(
         auth_manager, grant_on_second_attempt, clock, monkeypatch):
     monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
     for _ in range(2):
-        await auth_manager.register_attempt(IP, "root")
+        await auth_manager.register_attempt(IP)
 
     clock.now += 60
     await auth_manager.check_aggressive_scan(IP)
@@ -131,7 +157,7 @@ async def test_a_connection_without_auth_restarts_the_retention_period(
 
 @pytest.mark.parametrize("visit", [
     connect_without_auth,
-    lambda manager, ip: manager.register_attempt(ip, "root"),
+    lambda manager, ip: manager.register_attempt(ip),
 ], ids=["scans", "auth attempts"])
 async def test_full_table_forgets_the_ip_seen_longest_ago(auth_manager, clock, monkeypatch, visit):
     monkeypatch.setattr(auth_manager_module, "MAX_TRACKED_IPS", 3)
@@ -147,12 +173,11 @@ async def test_expired_grant_is_refused_without_waiting_for_the_sweep(
         auth_manager, grant_on_second_attempt, clock, monkeypatch):
     monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
     for _ in range(2):
-        await auth_manager.register_attempt(IP, "root")
+        await auth_manager.register_attempt(IP)
 
     clock.now += 101
 
     assert not auth_manager.is_granted(IP)
-    assert auth_manager.get_user_count(IP) == 0
     assert tracked_ips(auth_manager) == set()
 
 
@@ -160,11 +185,11 @@ async def test_an_attempt_after_expiry_starts_over(
         auth_manager, grant_on_second_attempt, clock, monkeypatch):
     monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
     for _ in range(2):
-        await auth_manager.register_attempt(IP, "root")
+        await auth_manager.register_attempt(IP)
 
     clock.now += 101
 
-    assert await auth_manager.register_attempt(IP, "root") == (False, 1, 2)
+    assert await auth_manager.register_attempt(IP) == (False, 1, 2)
 
 
 @pytest.mark.parametrize("retention, longest_wait", [(3600, 60), (10, 10), (0, 1)])
@@ -183,13 +208,6 @@ async def test_expired_state_is_swept_at_least_every_minute(monkeypatch, retenti
     await asyncio.wait([manager._cleanup_task])
 
     assert waits == [longest_wait]
-
-
-async def test_stored_usernames_are_capped_per_ip(auth_manager):
-    for i in range(1000):
-        await auth_manager.register_attempt(IP, f"user{i}")
-
-    assert auth_manager.get_user_count(IP) == 20
 
 
 async def test_stored_connection_times_are_capped_per_ip(auth_manager, clock):

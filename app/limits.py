@@ -40,11 +40,12 @@ class ConnectionDeadline:
 class ConnectionLimiter:
     """The connection limits of one protocol: in total, per IP, and new connections per IP over time.
 
+    Limiters that share count the two per-IP limits together, each still with its own total.
     Nothing here awaits, so a slot is checked and taken in one step.
     """
 
     def __init__(self, name: str, *, max_total: int, max_per_ip: int, rate_max: int,
-                 rate_window: int, max_tracked_ips: int):
+                 rate_window: int, max_tracked_ips: int, share_with: "ConnectionLimiter | None" = None):
         """A max_per_ip or rate_max of 0 turns that limit off."""
         self.name = name
         self.max_total = max_total
@@ -53,14 +54,15 @@ class ConnectionLimiter:
         self.rate_window = rate_window
         self.max_tracked_ips = max_tracked_ips
         self.open_connections = 0
-        self._open_per_ip: dict[str, int] = {}
+        self._open_per_ip: dict[str, int] = {} if share_with is None else share_with._open_per_ip
         # Times of the last rate_max accepted connections per IP, the longest idle IP first.
-        self._accepted: OrderedDict[str, deque[float]] = OrderedDict()
+        self._accepted: OrderedDict[str, deque[float]] = (
+            OrderedDict() if share_with is None else share_with._accepted)
         # Per IP: when it was last warned about, and how many refusals went unreported since.
         self._warnings: OrderedDict[str, tuple[float, int]] = OrderedDict()
 
     @classmethod
-    def from_config(cls, name: str) -> "ConnectionLimiter":
+    def from_config(cls, name: str, share_with: "ConnectionLimiter | None" = None) -> "ConnectionLimiter":
         return cls(
             name,
             max_total=config.MAX_CONCURRENT_SESSIONS,
@@ -68,6 +70,7 @@ class ConnectionLimiter:
             rate_max=config.CONN_RATE_MAX,
             rate_window=config.CONN_RATE_WINDOW,
             max_tracked_ips=config.MAX_TRACKED_IPS,
+            share_with=share_with,
         )
 
     def acquire(self, ip: str) -> bool:

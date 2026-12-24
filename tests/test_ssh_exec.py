@@ -23,10 +23,10 @@ def log_gate(database, monkeypatch):
     gate = asyncio.Event()
     log_event = database.log_event
 
-    async def held_back(**event):
-        if event["event_type"] is EventType.COMMAND:
+    async def held_back(event):
+        if event.event_type is EventType.COMMAND:
             await gate.wait()
-        await log_event(**event)
+        return await log_event(event)
 
     monkeypatch.setattr(database, "log_event", held_back)
     return gate

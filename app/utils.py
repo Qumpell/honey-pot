@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -23,7 +24,7 @@ class Classification(Enum):
     SCANNING = "scanning"
     EXPLOIT_ATTEMPT = "exploit_attempt"
     BOT_HARVESTING = "bot_harvesting"
-    CREDENTIAL_STUFFING = "credential_stuffing"
+    USERNAME_SWEEP = "username_sweep"
     MALWARE_DOWNLOAD = "malware_download"
     RECONNAISSANCE = "reconnaissance"
     CRITICAL_ACTIVITY = "critical_activity"
@@ -34,6 +35,26 @@ class SupportedProtocols(Enum):
     TELNET = "telnet"
 
 UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Event:
+    """One row of the logs table, as it is handed down to the database."""
+    timestamp: str
+    src_ip: str
+    src_port: int
+    dst_port: int
+    protocol: SupportedProtocols
+    event_type: EventType
+    raw: str
+    parsed: str = ""
+    classification: Classification = Classification.UNKNOWN
+    confidence: float = 0.0
+    details: str = "{}"
+    headers: str = "{}"
+    # The connection the event belongs to. None for a row that covers more than one.
+    session_id: str | None = None
+
 
 _ANSI_ESCAPE_RE = re.compile(
     r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])'
@@ -156,14 +177,14 @@ def _is_exploit_login(username: str, *secrets: str) -> bool:
     return name is not None
 
 
-def classify_attempt(username, password, start_time, unique_user_count) -> Classification:
+def classify_attempt(username, password, start_time, username_sweep) -> Classification:
     duration = time.time() - start_time
 
     if _is_exploit_login(username or "", password or ""):
         return Classification.EXPLOIT_ATTEMPT
 
-    if unique_user_count > 3:
-        return Classification.CREDENTIAL_STUFFING
+    if username_sweep:
+        return Classification.USERNAME_SWEEP
 
     if duration < 0.5:
         return Classification.BOT_HARVESTING
@@ -171,11 +192,11 @@ def classify_attempt(username, password, start_time, unique_user_count) -> Class
     return Classification.PASSWORD_GUESS
 
 
-def classify_pubkey_attempt(username, unique_user_count) -> Classification:
+def classify_pubkey_attempt(username, username_sweep) -> Classification:
     if _is_exploit_login(username or ""):
         return Classification.EXPLOIT_ATTEMPT
 
-    if unique_user_count > 3:
-        return Classification.CREDENTIAL_STUFFING
+    if username_sweep:
+        return Classification.USERNAME_SWEEP
 
     return Classification.PUBKEY_GUESS
