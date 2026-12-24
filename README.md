@@ -98,15 +98,25 @@ docker exec -it honeypot_app sqlite3 /app/data/honeypot.db "SELECT * FROM logs O
 You can configure the honeypot using environment variables defined in .env or via Docker Compose:
 
 - `HP_SSH_HOST_KEY`: Path to SSH host key (default: ssh_host_key).
-- `HP_MAX_CONNS`: Maximum concurrent connections (default: 50).
-- `HP_MAX_CMDS`: Maximum commands per session (default: 50).
+- `HP_MAX_CONNS`: Maximum concurrent connections per protocol (default: 50).
+- `HP_MAX_CONNS_PER_IP`: Maximum concurrent connections from one IP per protocol; 0 turns the limit off (default: 10).
+- `HP_CONN_RATE_MAX`: Connections accepted from one IP per protocol within the rate window; 0 turns the limit off (default: 30).
+- `HP_CONN_RATE_WINDOW`: Length of the rate window in seconds (default: 60).
+- `HP_MAX_CMDS`: Maximum commands per connection (default: 50).
 - `HP_MAX_CMD_LEN`: Maximum command length (default: 256).
-- `HP_SESSION_TIMEOUT`: Session idle timeout in seconds (default: 300).
+- `HP_SESSION_TIMEOUT`: Idle timeout in seconds, counted from when the client connects (default: 300).
+- `HP_MAX_SESSION_DURATION`: Seconds after which a connection is closed even if it is active (default: 600).
 - `HP_BRUTE_MIN/MAX`: Minimum/maximum attempts before granting access (default: 3/7).
 - `HP_AUTH_RETENTION`: Seconds an IP's login attempts and access grant are remembered (default: 3600).
 - `HP_MAX_TRACKED_IPS`: Maximum source IPs kept in memory per protocol; when full, the IP unseen longest is forgotten (default: 10000).
 - `HP_DB_PATH`: Database file path (default: honeypot.db).
 - `GRAFANA_PASSWORD`: Password to grafana.
+
+A refused connection is closed without a message and is not stored in the database.
+
+When testing locally, all clients may appear to share one IP address. Set `HP_MAX_CONNS_PER_IP=0` and `HP_CONN_RATE_MAX=0` to turn the per-IP limits off.
+
+These limits stop one client from taking over the honeypot. They do not protect against an attack from many addresses.
 
 ## Database Location
 
