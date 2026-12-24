@@ -239,7 +239,7 @@ async def test_telnet_username_without_a_password_is_not_a_scan(telnet_port, dat
     assert await stored(database) == []
 
 
-async def test_telnet_gives_a_shell_for_a_grant_earned_by_another_connection(
+async def test_telnet_refuses_a_login_whose_own_attempt_was_not_granted(
         telnet_port, database, auth_manager, monkeypatch):
     monkeypatch.setattr("app.auth_manager.BRUTE_MIN", 2)
     monkeypatch.setattr("app.auth_manager.BRUTE_MAX", 2)
@@ -253,9 +253,19 @@ async def test_telnet_gives_a_shell_for_a_grant_earned_by_another_connection(
     monkeypatch.setattr(auth_manager, "register_attempt", overtaken)
 
     async with telnet_client(telnet_port) as client:
-        assert "Welcome to Ubuntu" in await client.log_in()
+        await client.read_to("login: ")
+        client.send(USERNAME)
+        await client.read_to("Password: ")
+        client.send(GRANTED_PASSWORD)
+        # Another connection earned the grant meanwhile, but this attempt did not.
+        assert "Login incorrect" in await client.read_to("login: ")
 
-    assert [row[2] for row in await stored(database)] == ["auth_attempt"]
+        client.send(USERNAME)
+        await client.read_to("Password: ")
+        client.send(GRANTED_PASSWORD)
+        assert "Welcome to Ubuntu" in await client.read_to("$ ")
+
+    assert [row[2] for row in await stored(database)] == ["auth_attempt", "auth_attempt", "auth_granted"]
 
 
 async def test_events_are_counted_and_the_daily_summary_survives_a_restart(
