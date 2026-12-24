@@ -15,6 +15,7 @@ from typing import Protocol
 from app.auth_manager import AuthManager, ScanWindow
 from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
+from app.detection import USERNAME_SWEEP, CommandSequence, Detector
 from app.fake_shell import FakeShell
 from app.utils import Classification, Event, EventType, SupportedProtocols, classify_attempt, classify_pubkey_attempt, \
     UNKNOWN, hash_secret, log, now_iso, sanitize_identity, sanitize_input, to_json
@@ -67,6 +68,15 @@ TELNET_PROFILE = ProtocolProfile(
 )
 
 
+def _is_sweep(detections: list[dict]) -> bool:
+    return any(found["rule"] == USERNAME_SWEEP for found in detections)
+
+
+def _with_detections(details: dict, detections: list[dict]) -> dict:
+    """The details of an event, with the rules that it matched if there are any."""
+    return {**details, "detections": detections} if detections else details
+
+
 class Outcome(Enum):
     BLANK = auto()  # nothing was entered
     OUTPUT = auto()  # a command ran
@@ -83,10 +93,13 @@ class CommandResult:
 class SessionService:
     """One per protocol."""
 
-    def __init__(self, store: EventStore, auth_manager: AuthManager, profile: ProtocolProfile):
+    def __init__(self, store: EventStore, auth_manager: AuthManager, profile: ProtocolProfile,
+                 detector: Detector):
         self.store = store
         self.auth_manager = auth_manager
         self.profile = profile
+        # Shared with the other protocol.
+        self.detector = detector
         # Scan windows with refused connections that a waiting task is going to write.
         self._waiting: set[ScanWindow] = set()
         self._scan_writes: set[asyncio.Task] = set()
@@ -146,6 +159,7 @@ class ClientSession:
         self.start_time = time.time()
         # Counted for the whole connection, so that a new channel does not start over.
         self.command_count = 0
+        self.sequence = CommandSequence()
 
     @property
     def _tag(self) -> str:
@@ -159,12 +173,14 @@ class ClientSession:
                  self._tag, name, len(password) if password else 0)
 
         auth = self.service.auth_manager
-        granted, attempts, threshold = await auth.register_attempt(self.peer.ip, name)
-        classification = classify_attempt(username, password, self.start_time, auth.get_user_count(self.peer.ip))
+        granted, attempts, threshold = await auth.register_attempt(self.peer.ip)
+        detections = self.service.detector.password_attempt(self.peer.ip, name, password or "")
+        classification = classify_attempt(username, password, self.start_time, _is_sweep(detections))
 
         await self._record_login(
             EventType.AUTH_ATTEMPT, EventType.AUTH_GRANTED, f"{name}:{password_hash}",
-            {"username": name, "password_hash": password_hash}, classification, granted, attempts, threshold)
+            {"username": name, "password_hash": password_hash}, classification, detections,
+            granted, attempts, threshold)
         return granted
 
     async def public_key_attempt(self, username: str, fingerprint: str) -> bool:
@@ -172,14 +188,16 @@ class ClientSession:
         name = sanitize_identity(username)
 
         auth = self.service.auth_manager
-        granted, attempts, threshold = await auth.register_attempt(self.peer.ip, name)
-        classification = classify_pubkey_attempt(username, auth.get_user_count(self.peer.ip))
+        granted, attempts, threshold = await auth.register_attempt(self.peer.ip)
+        detections = self.service.detector.key_attempt(self.peer.ip, name)
+        classification = classify_pubkey_attempt(username, _is_sweep(detections))
 
         log.info("[%s] Public key attempt user='%s' key='%s'", self._tag, name, fingerprint)
 
         await self._record_login(
             EventType.AUTH_ATTEMPT_PUBKEY, EventType.AUTH_GRANTED_PUBKEY, f"{name}:{fingerprint}",
-            {"username": name, "pub_key": fingerprint}, classification, granted, attempts, threshold)
+            {"username": name, "pub_key": fingerprint}, classification, detections,
+            granted, attempts, threshold)
         return granted
 
     def open_shell(self, username: str) -> FakeShell | None:
@@ -200,7 +218,9 @@ class ClientSession:
             return CommandResult(Outcome.LIMIT)
 
         verdict = classify_command(line)
-        await self._record(EventType.COMMAND, line, {"cmd": line}, verdict.classification, verdict.details())
+        detections = self.service.detector.command(self.peer.ip, self.sequence, line)
+        await self._record(EventType.COMMAND, line, {"cmd": line}, verdict.classification,
+                           _with_detections(verdict.details(), detections))
 
         output = shell.handle_line(line)
         if output == "__EXIT__":
@@ -233,8 +253,9 @@ class ClientSession:
                 await self.service.store.update_details(window.row_id, to_json(details))
 
     async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
-                            classification: Classification, granted: bool, attempts: int, threshold: int):
-        await self._record(attempt_event, raw, parsed, classification)
+                            classification: Classification, detections: list[dict], granted: bool,
+                            attempts: int, threshold: int):
+        await self._record(attempt_event, raw, parsed, classification, _with_detections({}, detections))
 
         if not granted:
             return

@@ -15,6 +15,7 @@ os.environ["HP_SSH_HOST_KEY"] = os.path.join(_TMP, "ssh_host_key")
 
 from app import auth_manager as auth_manager_module  # noqa: E402
 from app import db  # noqa: E402
+from app.detection import Detector  # noqa: E402
 from app.limits import ConnectionLimiter  # noqa: E402
 from app.recorder import EventRecorder  # noqa: E402
 from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService  # noqa: E402
@@ -55,15 +56,21 @@ async def auth_manager():
 
 
 @pytest.fixture
-async def ssh_service(recorder, auth_manager):
-    service = SessionService(recorder, auth_manager, SSH_PROFILE)
+def detector():
+    """Shared by both services, as main() shares it."""
+    return Detector.from_config()
+
+
+@pytest.fixture
+async def ssh_service(recorder, auth_manager, detector):
+    service = SessionService(recorder, auth_manager, SSH_PROFILE, detector)
     yield service
     await service.close()
 
 
 @pytest.fixture
-async def telnet_service(recorder, auth_manager):
-    service = SessionService(recorder, auth_manager, TELNET_PROFILE)
+async def telnet_service(recorder, auth_manager, detector):
+    service = SessionService(recorder, auth_manager, TELNET_PROFILE, detector)
     yield service
     await service.close()
 

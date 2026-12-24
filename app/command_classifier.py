@@ -197,6 +197,24 @@ def _unquote(word: str) -> tuple[str, list[str]]:
     return _QUOTING_RE.sub(plain, word), substitutions
 
 
+def split_chain(line: str) -> list[str]:
+    """The commands of a chain one by one, split at ";", "&&", "||" and "&". A pipeline stays whole.
+
+    Words keep their quotes and redirects. The spacing between them and any comment are dropped.
+    """
+    commands: list[str] = []
+    words: list[str] = []
+    for token in _tokenize(line)[0]:
+        text = token.group()
+        if token.lastgroup == "punct" and (";" in text or "&&" in text or "||" in text or text == "&"):
+            commands.append(" ".join(words))
+            words = []
+        else:
+            words.append(text)
+    commands.append(" ".join(words))
+    return [command for command in commands if command]
+
+
 def _split_commands(line: str) -> tuple[list[_Command], int]:
     """Split chains, pipes and substitutions, keeping quoted text whole."""
     tokens, comment_start = _tokenize(line)

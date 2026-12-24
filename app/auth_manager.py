@@ -7,8 +7,7 @@ from dataclasses import dataclass, field
 
 from app.config import BRUTE_MIN, BRUTE_MAX, AUTH_RETENTION_PERIOD, MAX_SESSION_DURATION, MAX_TRACKED_IPS
 
-# Enough for the detection rules (more than 3 users, more than 6 connections) and no more.
-MAX_USERNAMES_PER_IP = 20
+# Enough for the burst rule (more than 6 connections) and no more.
 MAX_CONN_TIMES_PER_IP = 20
 MAX_SWEEP_INTERVAL = 60
 # Seconds during which the scanning connections from one IP are counted in the same row.
@@ -31,17 +30,21 @@ class ScanWindow:
 
 
 class AuthManager:
-    def __init__(self):
-        self._attempts = {}
-        self._thresholds = {}
-        self._granted = set()
+    """Login grants and scan rows of one protocol.
+
+    Managers given the same conn_history judge bursts from the connections of all of them.
+    """
+
+    def __init__(self, conn_history: dict[str, list[float]] | None = None):
+        self._attempts: dict[str, int] = {}
+        self._thresholds: dict[str, int] = {}
+        self._granted: set[str] = set()
         self._lock = asyncio.Lock()
-        self._tried_users = {}
         # Every IP with state in any table is listed here, the longest unseen first.
-        self._last_seen = OrderedDict()
+        self._last_seen: OrderedDict[str, float] = OrderedDict()
         self._cleanup_task = asyncio.create_task(self._periodic_cleanup())
-        self._conn_history = {}
-        self._scans = {}
+        self._conn_history = {} if conn_history is None else conn_history
+        self._scans: dict[str, ScanWindow] = {}
 
     def _touch(self, ip: str, now: float):
         """Record that ip was seen. If that overfills the table, forget the IP unseen longest."""
@@ -66,21 +69,17 @@ class AuthManager:
     def _forget(self, ip: str):
         self._attempts.pop(ip, None)
         self._thresholds.pop(ip, None)
-        self._tried_users.pop(ip, None)
-        self._last_seen.pop(ip, None)
+        seen = self._last_seen.pop(ip)
         self._granted.discard(ip)
-        self._conn_history.pop(ip, None)
         self._scans.pop(ip, None)
+        # A shared history stays if another manager has counted a connection since this one saw ip.
+        history = self._conn_history.get(ip)
+        if history and history[-1] <= seen:
+            del self._conn_history[ip]
 
-    async def register_attempt(self, ip: str, username:str):
+    async def register_attempt(self, ip: str):
         async with self._lock:
             self._touch(ip, time.time())
-
-            if username:
-                if ip not in self._tried_users:
-                    self._tried_users[ip] = set()
-                if len(self._tried_users[ip]) < MAX_USERNAMES_PER_IP:
-                    self._tried_users[ip].add(username)
 
             cur = self._attempts.get(ip, 0) + 1
             self._attempts[ip] = cur
@@ -101,10 +100,6 @@ class AuthManager:
     def is_granted(self, ip: str) -> bool:
         self._forget_expired(time.time())
         return ip in self._granted
-
-    def get_user_count(self, ip: str) -> int:
-        self._forget_expired(time.time())
-        return len(self._tried_users.get(ip, set()))
 
     async def _periodic_cleanup(self):
         while True:

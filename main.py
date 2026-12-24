@@ -2,6 +2,7 @@ import sys
 
 from app.auth_manager import AuthManager
 from app.db import Database
+from app.detection import Detector
 from app.limits import ConnectionLimiter
 from app.recorder import EventRecorder
 from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService
@@ -56,10 +57,13 @@ async def main():
     asyncio.create_task(stats.run_background_saver(interval=30))
 
     # Created here so that shutdown can stop their cleanup tasks.
-    ssh_auth_manager = AuthManager()
-    telnet_auth_manager = AuthManager()
-    ssh_service = SessionService(recorder, ssh_auth_manager, SSH_PROFILE)
-    telnet_service = SessionService(recorder, telnet_auth_manager, TELNET_PROFILE)
+    # Grants and scan rows are per protocol. Detection and scan bursts look at both together.
+    detector = Detector.from_config()
+    arrivals: dict[str, list[float]] = {}
+    ssh_auth_manager = AuthManager(arrivals)
+    telnet_auth_manager = AuthManager(arrivals)
+    ssh_service = SessionService(recorder, ssh_auth_manager, SSH_PROFILE, detector)
+    telnet_service = SessionService(recorder, telnet_auth_manager, TELNET_PROFILE, detector)
     # One limiter for all SSH connections: asyncssh makes a HoneySSHServer for each of them.
     ssh_limiter = ConnectionLimiter.from_config("SSH")
     # The per-IP limits count both protocols together.

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sqlite3
 from datetime import datetime
 
@@ -69,6 +70,36 @@ async def test_main_counts_the_per_ip_limit_over_both_protocols(tmp_path, monkey
 
     assert [client.served for client in clients] == [True, True, False, False]
     await stop_main(app)
+
+
+async def test_main_detects_over_both_protocols(tmp_path, monkeypatch, open_client):
+    monkeypatch.setattr("app.config.DETECT_BRUTE_ATTEMPTS", 2)
+    path = str(tmp_path / "main.db")
+    app, ports = await start_main(path, monkeypatch)
+
+    # Seven connections that never log in, which is a burst only when both protocols are added up.
+    for protocol in ["ssh"] * 4 + ["telnet"] * 3:
+        client = await open_client(ports[protocol])
+        client.writer.close()
+    async with connect_ssh(ports["ssh"]):
+        pass
+    reader, writer = await asyncio.open_connection(LOOPBACK, ports["telnet"])
+    for line, answer in (("", b"login: "), (f"{USERNAME}\r\n", b"Password: "), (f"{GRANTED_PASSWORD}\r\n", b"$ ")):
+        writer.write(line.encode())
+        await asyncio.wait_for(reader.readuntil(answer), TIMEOUT)
+    writer.close()
+    await stop_main(app)
+
+    stored = sqlite3.connect(path)
+    try:
+        rows = stored.execute("SELECT protocol, event_type, details FROM logs ORDER BY id").fetchall()
+    finally:
+        stored.close()
+    scans = {protocol: json.loads(details) for protocol, event, details in rows if event == "connection_lost"}
+    assert (scans["ssh"]["connections"], scans["telnet"]["connections"]) == (4, 3)
+    assert scans["telnet"]["conn_frequency"] == "high"
+    logins = [(protocol, json.loads(details)) for protocol, event, details in rows if event == "auth_attempt"]
+    assert logins == [("ssh", {}), ("telnet", {"detections": [{"rule": "brute_force_rate", "attempts": 2}]})]
 
 
 async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monkeypatch):

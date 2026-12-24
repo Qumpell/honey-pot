@@ -24,7 +24,7 @@ class Classification(Enum):
     SCANNING = "scanning"
     EXPLOIT_ATTEMPT = "exploit_attempt"
     BOT_HARVESTING = "bot_harvesting"
-    CREDENTIAL_STUFFING = "credential_stuffing"
+    USERNAME_SWEEP = "username_sweep"
     MALWARE_DOWNLOAD = "malware_download"
     RECONNAISSANCE = "reconnaissance"
     CRITICAL_ACTIVITY = "critical_activity"
@@ -177,14 +177,14 @@ def _is_exploit_login(username: str, *secrets: str) -> bool:
     return name is not None
 
 
-def classify_attempt(username, password, start_time, unique_user_count) -> Classification:
+def classify_attempt(username, password, start_time, username_sweep) -> Classification:
     duration = time.time() - start_time
 
     if _is_exploit_login(username or "", password or ""):
         return Classification.EXPLOIT_ATTEMPT
 
-    if unique_user_count > 3:
-        return Classification.CREDENTIAL_STUFFING
+    if username_sweep:
+        return Classification.USERNAME_SWEEP
 
     if duration < 0.5:
         return Classification.BOT_HARVESTING
@@ -192,11 +192,11 @@ def classify_attempt(username, password, start_time, unique_user_count) -> Class
     return Classification.PASSWORD_GUESS
 
 
-def classify_pubkey_attempt(username, unique_user_count) -> Classification:
+def classify_pubkey_attempt(username, username_sweep) -> Classification:
     if _is_exploit_login(username or ""):
         return Classification.EXPLOIT_ATTEMPT
 
-    if unique_user_count > 3:
-        return Classification.CREDENTIAL_STUFFING
+    if username_sweep:
+        return Classification.USERNAME_SWEEP
 
     return Classification.PUBKEY_GUESS
