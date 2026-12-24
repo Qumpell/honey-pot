@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import asyncssh
 import pytest
@@ -68,17 +69,21 @@ def limiter_with(**limit_settings):
     return limiter
 
 
-async def test_connections_over_the_per_ip_limit_are_dropped(start_server, open_client, database, auth_manager):
+async def test_connections_over_the_per_ip_limit_are_dropped(start_server, open_client, database, auth_manager,
+                                                            ssh_service):
     limiter = limiter_with(max_per_ip=2)
     port = await start_server(limiter)
 
     clients = [await open_client(port) for _ in range(5)]
-    await finish_tasks("AuthManager.check_aggressive_scan")
+    await finish_tasks("SessionService.count_refused")
 
     assert [client.served for client in clients] == [True, True, False, False, False]
-    assert await database.query_recent_logs() == []
-    # Refused connections still count toward scan detection.
-    assert len(auth_manager._conn_history[LOOPBACK]) == 5
+    # Refused connections count toward scan detection and are stored. The two that are open do not yet.
+    assert len(auth_manager._conn_history[LOOPBACK]) == 3
+    await ssh_service.close()
+    [row] = await database.query_recent_logs()
+    details = json.loads(row["details"])
+    assert (details["connections"], details["refused"]) == (3, 3)
 
     clients[0].writer.close()
     await wait_until(lambda: limiter.open_connections == 1)

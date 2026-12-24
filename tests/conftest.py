@@ -55,13 +55,17 @@ async def auth_manager():
 
 
 @pytest.fixture
-def ssh_service(recorder, auth_manager):
-    return SessionService(recorder, auth_manager, SSH_PROFILE)
+async def ssh_service(recorder, auth_manager):
+    service = SessionService(recorder, auth_manager, SSH_PROFILE)
+    yield service
+    await service.close()
 
 
 @pytest.fixture
-def telnet_service(recorder, auth_manager):
-    return SessionService(recorder, auth_manager, TELNET_PROFILE)
+async def telnet_service(recorder, auth_manager):
+    service = SessionService(recorder, auth_manager, TELNET_PROFILE)
+    yield service
+    await service.close()
 
 
 @pytest.fixture

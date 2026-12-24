@@ -94,7 +94,7 @@ class Database:
                               classification: Classification = Classification.UNKNOWN,
                               confidence: float = 0.0,
                               details: str = "{}",
-                              headers: str = "{}"):
+                              headers: str = "{}") -> int:
 
         classification_str = classification.value
         protocol_str = protocol.value
@@ -104,7 +104,7 @@ class Database:
 
         day = timestamp.split("T")[0] if "T" in timestamp else timestamp[:10]
         async with self._lock:
-            await self._conn.execute("""
+            cursor = await self._conn.execute("""
                 INSERT INTO logs
                 (timestamp, day, src_ip, src_port, dst_port, protocol, event_type,
                  raw, parsed, classification, confidence, details, headers)
@@ -113,6 +113,16 @@ class Database:
                 timestamp, day, src_ip, src_port, dst_port, protocol_str, event_type_str,
                 raw, parsed, classification_str, confidence, details, headers
             ))
+            await self._conn.commit()
+            assert cursor.lastrowid is not None  # an INSERT always sets it
+            return cursor.lastrowid
+
+    async def update_details(self, row_id: int, details: str):
+        """Replace the details of a stored event."""
+        if self._conn is None:
+            await self.open()
+        async with self._lock:
+            await self._conn.execute("UPDATE logs SET details = ? WHERE id = ?", (details, row_id))
             await self._conn.commit()
 
     async def upsert_daily_summary(self, day: str,

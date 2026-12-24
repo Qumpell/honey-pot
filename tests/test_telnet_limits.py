@@ -1,4 +1,5 @@
 import asyncio
+import json
 import socket
 
 import pytest
@@ -29,15 +30,19 @@ async def start_server(telnet_service):
     await finish_tasks("HoneyTelnetServer._handle_connection")
 
 
-async def test_connections_over_the_per_ip_limit_are_dropped(start_server, open_client, database, auth_manager):
+async def test_connections_over_the_per_ip_limit_are_dropped(start_server, open_client, database, auth_manager,
+                                                            telnet_service):
     server, port = await start_server(max_per_ip=2)
 
     clients = [await open_client(port) for _ in range(5)]
 
     assert [client.served for client in clients] == [True, True, False, False, False]
-    assert await database.query_recent_logs() == []
-    # Refused connections still count toward scan detection.
-    assert len(auth_manager._conn_history[LOOPBACK]) == 5
+    # Refused connections count toward scan detection and are stored. The two that are open do not yet.
+    assert len(auth_manager._conn_history[LOOPBACK]) == 3
+    await telnet_service.close()
+    [row] = await database.query_recent_logs()
+    details = json.loads(row["details"])
+    assert (details["connections"], details["refused"]) == (3, 3)
 
     clients[0].writer.close()
     await wait_until(lambda: server.limiter.open_connections == 1)
