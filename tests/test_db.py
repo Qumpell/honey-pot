@@ -1,5 +1,7 @@
+import asyncio
 import sqlite3
 
+import aiosqlite
 import pytest
 
 from app import db
@@ -109,6 +111,60 @@ async def test_a_new_database_has_the_session_column(tmp_path, monkeypatch, sche
         await database.close()
 
     assert session_columns_and_indexes(path) == (1, 1)
+
+
+@pytest.fixture
+async def connections(monkeypatch):
+    """Every connection the database makes. Those left open are closed, or pytest would never exit."""
+    made = []
+    connect = aiosqlite.connect
+
+    async def record(*args, **kwargs):
+        made.append(await connect(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(db.aiosqlite, "connect", record)
+    yield made
+    for connection in made:
+        await connection.close()
+
+
+async def assert_closed(connection):
+    with pytest.raises(ValueError, match="no active connection"):
+        await connection.execute("SELECT 1")
+
+
+async def test_opening_twice_at_once_makes_one_connection(tmp_path, connections):
+    path = str(tmp_path / "old.db")
+    write(path, OLD_SCHEMAS["schema file"])
+    database = db.Database(path)
+
+    first, second = await asyncio.gather(database.open(), database.open())
+
+    assert first is second
+    assert len(connections) == 1
+    await database.close()
+
+
+async def test_closing_while_opening_leaves_nothing_open(tmp_path, connections):
+    database = db.Database(str(tmp_path / "honeypot.db"))
+
+    await asyncio.gather(database.open(), database.close())
+
+    await assert_closed(connections[0])
+
+
+async def test_a_failed_open_closes_its_connection(tmp_path, connections, monkeypatch):
+    async def fail(connection):
+        raise sqlite3.OperationalError("cannot migrate")
+
+    monkeypatch.setattr(db, "_migrate", fail)
+    database = db.Database(str(tmp_path / "honeypot.db"))
+
+    with pytest.raises(sqlite3.OperationalError, match="cannot migrate"):
+        await database.open()
+
+    await assert_closed(connections[0])
 
 
 async def test_the_rows_of_one_connection_share_its_id(ssh_service, database, grant_on_second_attempt):

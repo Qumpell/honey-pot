@@ -40,15 +40,29 @@ class Database:
         self.path = path
         self._conn: Optional[aiosqlite.Connection] = None
         self._lock = asyncio.Lock()
+        # Held while the connection is made or closed. Not _lock, which the writes hold.
+        self._open_lock = asyncio.Lock()
 
     async def open(self):
+        async with self._open_lock:
+            if self._conn is None:
+                self._conn = await self._connect()
+            return self._conn
+
+    async def _connect(self) -> aiosqlite.Connection:
         db_path = self.path
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
 
-        if self._conn is not None:
-            return self._conn
-
         conn = await aiosqlite.connect(db_path, timeout=5.0)
+        try:
+            await self._set_up(conn)
+        except BaseException:
+            # An open connection would keep the process from exiting.
+            await conn.close()
+            raise
+        return conn
+
+    async def _set_up(self, conn: aiosqlite.Connection):
         await _apply_pragmas(conn)
 
         schema_path = SCHEMA_FILE
@@ -85,16 +99,16 @@ class Database:
             """)
         await _migrate(conn)
         await conn.commit()
-        self._conn = conn
-        return self._conn
 
     async def close(self):
-        if self._conn:
-            try:
-                await self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
+        # Waits for an open in progress, which would otherwise leave its connection behind.
+        async with self._open_lock:
+            if self._conn:
+                try:
+                    await self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
 
     async def log_event(self, event: Event) -> int:
         if self._conn is None:
