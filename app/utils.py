@@ -91,22 +91,47 @@ def sanitize_identity(value: str, max_len=64) -> str:
     value = value.replace("\x00", "")
     return "".join(c if c.isprintable() else "_" for c in value)
 
+# Real injection structure only: ordinary passwords are full of ";", "--" and words like "union".
+_SQL_GAP = r"(?:\s|\+|/\*.*?\*/)+"
+_EXPLOIT_PATTERNS = (
+    ("log4shell", r"\$\{(jndi|ctx):"),
+    ("sql_injection", rf"\bunion\b{_SQL_GAP}(?:all{_SQL_GAP})?select\b|\bor\s+(\d+)\s*=\s*\1\b"),
+    ("web_shell", r"(<\?php|base64_decode|eval\(|passthru|shell_exec)"),
+    ("binary_payload", r"(\\x[0-9a-f]{2}){4,}"),
+)
+# Not applied to commands, where quoted arguments and system paths are normal.
+_LOGIN_ONLY_PATTERNS = (
+    # ' or '1'='1
+    ("sql_injection", r"""['"][\s)]*\b(?:or|and)\b[\s(]*['"]?\w*['"]?\s*="""),
+    # admin'--
+    ("sql_injection", r"""['"][\s)]*(?:--(?:\s|$)|#\s*$)"""),
+    ("sql_injection", r"\b(?:or|and)\s+sleep\s*\("),
+    # '; drop table
+    ("sql_injection",
+     r"""['";]\s*(?:drop\s+(?:table|database)\b|delete\s+from\b|insert\s+into\b|waitfor\s+delay\b|exec\s+xp_)"""),
+    ("path_traversal", r"(\.\./|\.\.\\|/etc/passwd|/windows/system32)"),
+)
+
+
+def _find_pattern(patterns, *values: str) -> str | None:
+    for name, pattern in patterns:
+        if any(re.search(pattern, value, re.IGNORECASE) for value in values):
+            return name
+    return None
+
+
+def _is_exploit_login(username: str, *secrets: str) -> bool:
+    name = _find_pattern(_EXPLOIT_PATTERNS + _LOGIN_ONLY_PATTERNS, username, *secrets)
+    if name:
+        log.warning(f"[ALARM] Detect {name} in auth attempt from {sanitize_identity(username)}")
+    return name is not None
+
+
 def classify_attempt(username, password, start_time, unique_user_count) -> Classification:
     duration = time.time() - start_time
-    combined = f"{username}:{password}"
 
-    patterns = {
-        "log4shell": r"\$\{(jndi|ctx):",
-        "sql_injection": r"(union|select|or\s+1=1|--|;|drop\s+table)",
-        "path_traversal": r"(\.\./|\.\.\\|/etc/passwd|/windows/system32)",
-        "web_shell": r"(<\?php|base64_decode|eval\(|passthru|shell_exec)",
-        "binary_payload": r"(\\x[0-9a-f]{2}){4,}"
-    }
-
-    for name, pattern in patterns.items():
-        if re.search(pattern, combined, re.IGNORECASE):
-            log.warning(f"[ALARM] Detect {name} in auth attempt from {username}")
-            return Classification.EXPLOIT_ATTEMPT
+    if _is_exploit_login(username or "", password or ""):
+        return Classification.EXPLOIT_ATTEMPT
 
     if unique_user_count > 3:
         return Classification.CREDENTIAL_STUFFING
@@ -115,6 +140,17 @@ def classify_attempt(username, password, start_time, unique_user_count) -> Class
         return Classification.BOT_HARVESTING
 
     return Classification.PASSWORD_GUESS
+
+
+def classify_pubkey_attempt(username, unique_user_count) -> Classification:
+    if _is_exploit_login(username or ""):
+        return Classification.EXPLOIT_ATTEMPT
+
+    if unique_user_count > 3:
+        return Classification.CREDENTIAL_STUFFING
+
+    return Classification.PUBKEY_GUESS
+
 
 def classify_command(line: str) -> Classification:
     line = line.strip().lower()

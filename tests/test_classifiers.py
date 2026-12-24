@@ -53,3 +53,42 @@ def test_injection_in_credentials_is_an_exploit_attempt(username, password):
 ])
 def test_command_classification(command, expected):
     assert classify_command(command) == expected
+
+
+@pytest.mark.parametrize("username, password", [
+    ("admin", "admin;123"),
+    ("admin", "pa--word"),
+    ("admin", "Reunion2024"),
+    ("selection", "x"),
+    ("union", "select"),
+    ("admin", "a;b;c"),
+    ("admin", "--secret--"),
+    ("admin", "don't--stop"),
+    ("admin", "p@ss'#1"),
+    ("admin", "drop table"),
+    ("admin", "rock'n'roll or bust"),
+    ("admin", "color or 1=2"),
+    ("o'brien", "x"),
+])
+def test_ordinary_credentials_are_not_an_exploit_attempt(username, password):
+    assert slow_attempt(username, password) == Classification.PASSWORD_GUESS
+
+
+@pytest.mark.parametrize("username, password", [
+    ("admin", "' or '1'='1"),
+    ("admin", '" or ""="'),
+    ("admin", "') OR ('a'='a"),
+    ("admin", "x or 1=1"),
+    ("admin'--", "x"),
+    ("admin' #", "x"),
+    ("admin", "') -- "),
+    ("admin", "1 union all select password from users"),
+    ("admin", "1/**/UNION/**/SELECT/**/1"),
+    ("admin", "1'+union+select+1"),
+    ("admin", "1; DROP TABLE users"),
+    ("admin", "x'; insert into users values ('a')"),
+    ("admin", "' AND SLEEP(5)-- "),
+    ("admin", "1'; WAITFOR DELAY '0:0:5'"),
+])
+def test_sql_injection_in_credentials_is_an_exploit_attempt(username, password):
+    assert slow_attempt(username, password) == Classification.EXPLOIT_ATTEMPT

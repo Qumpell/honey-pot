@@ -9,7 +9,7 @@ from app.db import log_event
 from app.limits import ConnectionDeadline, ConnectionLimiter
 from app.ssh.ssh_session import HoneySSHSession
 from app.utils import now_iso, log, EventType, SupportedProtocols, Classification, UNKNOWN, normalize_str, \
-    classify_attempt
+    classify_attempt, classify_pubkey_attempt
 from app.utils import sanitize_identity, to_json, hash_secret
 
 MAX_CHANNELS = 4
@@ -142,9 +142,7 @@ class HoneySSHServer(asyncssh.SSHServer):
 
         granted, attempts, threshold = await self.auth_manager.register_attempt(peer["ip"], sanitized_username)
         user_count = self.auth_manager.get_user_count(self._get_peer_info()["ip"])
-        classification = Classification.PUBKEY_GUESS
-        if user_count > 3:
-            classification = Classification.CREDENTIAL_STUFFING
+        classification = classify_pubkey_attempt(username, user_count)
 
         log.info("[SSH] Public key attempt user='%s' key='%s'", sanitized_username, fingerprint)
 
