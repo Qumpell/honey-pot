@@ -92,7 +92,9 @@ def sanitize_identity(value: str, max_len=64) -> str:
     return "".join(c if c.isprintable() else "_" for c in value)
 
 # Real injection structure only: ordinary passwords are full of ";", "--" and words like "union".
-_SQL_GAP = r"(?:\s|\+|/\*.*?\*/)+"
+# These run on passwords of any length, so no two parts of a pattern may be able to match the same text in
+# many ways. A comment ends at its first "*/" and is searched only so far.
+_SQL_GAP = r"(?:\s|\+|/\*(?:[^*]|\*(?!/)){0,64}\*/)+"
 _EXPLOIT_PATTERNS = (
     ("log4shell", r"\$\{(jndi|ctx):"),
     ("sql_injection", rf"\bunion\b{_SQL_GAP}(?:all{_SQL_GAP})?select\b|\bor\s+(\d+)\s*=\s*\1\b"),
@@ -102,10 +104,12 @@ _EXPLOIT_PATTERNS = (
 # Not applied to commands, where quoted arguments and system paths are normal.
 _LOGIN_ONLY_PATTERNS = (
     # ' or '1'='1
-    ("sql_injection", r"""['"][\s)]*\b(?:or|and)\b[\s(]*['"]?\w*['"]?\s*="""),
+    ("sql_injection", r"""['"][\s)]*\b(?:or|and)\b[\s(]*(?:(?:['"]\w*['"]?|\w+['"]?)\s*)?="""),
+    # ' or true
+    ("sql_injection", r"""['"][\s)]*\bor\s+true\b"""),
     # admin'--
     ("sql_injection", r"""['"][\s)]*(?:--(?:\s|$)|#\s*$)"""),
-    ("sql_injection", r"\b(?:or|and)\s+sleep\s*\("),
+    ("sql_injection", r"(?:\b(?:or|and)|;\s*select)\s+(?:pg_)?sleep\s*\("),
     # '; drop table
     ("sql_injection",
      r"""['";]\s*(?:drop\s+(?:table|database)\b|delete\s+from\b|insert\s+into\b|waitfor\s+delay\b|exec\s+xp_)"""),

@@ -211,3 +211,23 @@ def test_command_has_every_tag_and_the_highest_severity(command, severity, tags)
 ])
 def test_hostile_nesting_is_classified_without_an_error(command):
     assert classify_command(command).tags
+
+
+@pytest.mark.parametrize("password", [
+    "union" + "/**/" * 23 + "x",
+    "union /*" * 8000,
+    "'or" + " " * 32000 + "x",
+], ids=["closed-comments", "open-comments", "spaces-after-or"])
+def test_hostile_password_is_classified_quickly(password):
+    started = time.perf_counter()
+    slow_attempt("admin", password)
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.parametrize("password", [
+    "' or true--",
+    "1;SELECT pg_sleep(5)",
+    "x'; select sleep(5)",
+])
+def test_injection_without_a_comparison_is_an_exploit_attempt(password):
+    assert slow_attempt("admin", password) == Classification.EXPLOIT_ATTEMPT
