@@ -23,11 +23,11 @@ PROMPT_END = "$ "
 
 
 @pytest.fixture
-async def ssh_port(database, auth_manager, grant_on_second_attempt):
+async def ssh_port(ssh_service, grant_on_second_attempt):
     # start_ssh_honeypot() listens on 0.0.0.0, so the test listens on loopback itself.
     await ensure_host_key()
     limiter = ConnectionLimiter.from_config("SSH")
-    server = await listen_ssh(auth_manager, limiter, host=LOOPBACK, port=0)
+    server = await listen_ssh(ssh_service, limiter, host=LOOPBACK, port=0)
     yield server.get_port()
     await HoneySSHServer.close_all_sessions()
     server.close()

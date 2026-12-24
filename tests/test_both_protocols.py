@@ -59,8 +59,8 @@ async def ssh_port(start_server):
 
 
 @pytest.fixture
-async def telnet_port(database, auth_manager):
-    server = HoneyTelnetServer(auth_manager=auth_manager)
+async def telnet_port(telnet_service):
+    server = HoneyTelnetServer(service=telnet_service)
     await server.start(host=LOOPBACK, port=0)
     assert server.server
     yield server.server.sockets[0].getsockname()[1]

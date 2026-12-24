@@ -1,9 +1,11 @@
 import sys
 
+from app import db
 from app.auth_manager import AuthManager
 from app.db import init_db, close_db, set_stats_manager
 from app.db import log_event
 from app.db import query_recent_logs
+from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService
 from app.ssh.ssh_server import HoneySSHServer
 from app.stats import StatsManager
 from app.utils import now_iso, log, SupportedProtocols, EventType, Classification
@@ -54,8 +56,10 @@ async def main():
     # Created here so that shutdown can stop their cleanup tasks.
     ssh_auth_manager = AuthManager()
     telnet_auth_manager = AuthManager()
-    ssh_server = await start_ssh_honeypot(ssh_auth_manager, port=2222)
-    telnet_server = await start_telnet_honeypot(telnet_auth_manager, port=2223)
+    ssh_service = SessionService(db, ssh_auth_manager, SSH_PROFILE)
+    telnet_service = SessionService(db, telnet_auth_manager, TELNET_PROFILE)
+    ssh_server = await start_ssh_honeypot(ssh_service, port=2222)
+    telnet_server = await start_telnet_honeypot(telnet_service, port=2223)
     log.info("Honeypot running. SSH on 2222, Telnet on 2223. Ctrl+C to stop.")
 
     stop_event = asyncio.Event()

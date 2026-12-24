@@ -16,6 +16,7 @@ os.environ["HP_SSH_HOST_KEY"] = os.path.join(_TMP, "ssh_host_key")
 from app import auth_manager as auth_manager_module  # noqa: E402
 from app import db  # noqa: E402
 from app.limits import ConnectionLimiter  # noqa: E402
+from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService  # noqa: E402
 from app.ssh.ssh_server import HoneySSHServer  # noqa: E402
 from app.startup import ensure_host_key, listen_ssh  # noqa: E402
 
@@ -45,7 +46,17 @@ async def auth_manager():
 
 
 @pytest.fixture
-async def start_server(database, auth_manager, monkeypatch):
+def ssh_service(database, auth_manager):
+    return SessionService(database, auth_manager, SSH_PROFILE)
+
+
+@pytest.fixture
+def telnet_service(database, auth_manager):
+    return SessionService(database, auth_manager, TELNET_PROFILE)
+
+
+@pytest.fixture
+async def start_server(ssh_service, monkeypatch):
     """Start an SSH honeypot on loopback that grants the first password."""
     from tests.helpers import LOOPBACK, TIMEOUT, finish_tasks
 
@@ -56,7 +67,7 @@ async def start_server(database, auth_manager, monkeypatch):
 
     async def start(limiter=None):
         limiter = limiter or ConnectionLimiter.from_config("SSH")
-        server = await listen_ssh(auth_manager, limiter, host=LOOPBACK, port=0)
+        server = await listen_ssh(ssh_service, limiter, host=LOOPBACK, port=0)
         servers.append(server)
         return server.get_port()
 

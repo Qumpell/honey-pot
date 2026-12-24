@@ -3,11 +3,9 @@ import codecs
 
 import asyncssh
 
-from app.auth_manager import AuthManager
 from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
 from app.db import log_event, PROM_SESSION_GAUGE
-from app.fake_shell import FakeShell
 from app.utils import now_iso, log, sanitize_input, EventType, UNKNOWN, SupportedProtocols, to_json
 
 
@@ -16,7 +14,7 @@ MAX_PENDING_INPUT = 64 * 1024
 
 
 class HoneySSHSession(asyncssh.SSHServerSession):
-    def __init__(self, conn, auth_manager:AuthManager, server):
+    def __init__(self, conn, server):
         self.conn = conn
         self.server = server
         self._chan = None
@@ -28,7 +26,6 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self._exec_command = None
         # Set by exit: this channel runs nothing more.
         self._exited = False
-        self.auth_manager = auth_manager
         self._process_lock = asyncio.Lock()
 
     def connection_made(self, chan):
@@ -63,7 +60,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         else:
             self._buffer += str(data)
         if len(self._buffer) > MAX_PENDING_INPUT:
-            log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.peer_info["ip"])
+            log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.client.peer.ip)
             self.server.disconnect()
             # What has arrived is still recorded, including a last line that never ended.
             self._buffer += "\n"
@@ -124,13 +121,13 @@ class HoneySSHSession(asyncssh.SSHServerSession):
 
     async def _log_command(self, line: str):
         # Kept from the start of the connection: asyncssh no longer knows the address once it is closed.
-        peer = self.server.peer_info
+        peer = self.server.client.peer
         verdict = classify_command(line)
         await log_event(
             timestamp=now_iso(),
-            src_ip=peer["ip"],
-            src_port=peer["src_port"],
-            dst_port=peer["dst_port"],
+            src_ip=peer.ip,
+            src_port=peer.src_port,
+            dst_port=peer.dst_port,
             protocol=SupportedProtocols.SSH,
             event_type=EventType.COMMAND,
             raw=line,
@@ -181,14 +178,12 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         if self.shell:
             return False
 
-        ip = self.server.peer_info["ip"]
         username = self.conn.get_extra_info("username") or UNKNOWN
 
-        if not self.auth_manager.is_granted(ip):
+        self.shell = self.server.client.open_shell(username)
+        if not self.shell:
             self._write("\r\nLogin incorrect\r\n")
             return False
-
-        self.shell = FakeShell(log, username=username)
         return True
 
     def exec_requested(self, command):

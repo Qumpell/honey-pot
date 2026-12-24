@@ -10,14 +10,14 @@ from tests.helpers import LOOPBACK, TIMEOUT, finish_tasks, longest_hold, wait_un
 
 
 @pytest.fixture
-async def start_server(database, auth_manager):
+async def start_server(telnet_service):
     servers = []
 
     async def start(**limit_settings):
         limiter = ConnectionLimiter.from_config("TELNET")
         for name, value in limit_settings.items():
             setattr(limiter, name, value)
-        server = HoneyTelnetServer(auth_manager=auth_manager, limiter=limiter)
+        server = HoneyTelnetServer(service=telnet_service, limiter=limiter)
         await server.start(host=LOOPBACK, port=0)
         servers.append(server)
         assert server.server
