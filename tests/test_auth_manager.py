@@ -87,13 +87,13 @@ def tracked_ips(manager):
         manager._granted,
         manager._last_seen,
         manager._conn_history,
-        manager._last_scan_log,
+        manager._scans,
     )
 
 
 async def connect_without_auth(manager, ip):
     await manager.check_aggressive_scan(ip)
-    await manager.should_log_scan(ip)
+    manager.count_scan(ip, False)
 
 
 async def test_cleanup_removes_expired_scanner_ips(auth_manager, clock, monkeypatch):

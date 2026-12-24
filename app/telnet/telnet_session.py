@@ -15,10 +15,12 @@ CLOSE_GRACE = 2
 
 
 class HoneyTelnetSession:
-    def __init__(self, reader, writer, client: ClientSession):
+    def __init__(self, reader, writer, client: ClientSession, aggressive: bool):
         self.reader = reader
         self.writer = writer
         self.client = client
+        # Whether the connection arrived as part of a burst.
+        self.aggressive = aggressive
         self._deadline = None
         self._expired = False
         self._history = []
@@ -185,7 +187,7 @@ class HoneyTelnetSession:
             log.error(f"[TELNET] Session error: {e}")
         finally:
             if not self.auth_activity_detected:
-                await self.client.record_scan()
+                await self.client.record_scan(self.aggressive)
             PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
             self._deadline.cancel()
             await self._close()

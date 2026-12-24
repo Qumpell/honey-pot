@@ -91,6 +91,12 @@ async def main():
         except Exception as e:
             log.error(f"Telnet stop error: {e}")
 
+        for service in (ssh_service, telnet_service):
+            try:
+                await service.close()
+            except Exception as e:
+                log.error(f"Final scan write error: {e}")
+
         await ssh_auth_manager.close_cleaning_task()
         await telnet_auth_manager.close_cleaning_task()
 

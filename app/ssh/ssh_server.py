@@ -14,6 +14,7 @@ MAX_UNSENT_OUTPUT = 1024 * 1024
 
 class HoneySSHServer(asyncssh.SSHServer):
     _all_connections = set()
+    _scan_tasks = set()
     # Set by connection_made(), which asyncssh calls before anything else.
     client: ClientSession
 
@@ -69,10 +70,13 @@ class HoneySSHServer(asyncssh.SSHServer):
         log.debug("[SSH] connection_made() called")
         self.conn = conn
         self.client = self.service.open(self._get_peer())
-        asyncio.create_task(
+        # Whether the connection arrived as part of a burst. connection_made() cannot wait for it.
+        self._aggressive = asyncio.create_task(
             self.auth_manager.check_aggressive_scan(self.client.peer.ip))
         if not self.limiter.acquire(self.client.peer.ip):
             self._refused = True
+            self._aggressive.add_done_callback(
+                lambda task: self.service.count_refused(self.client.peer.ip, task.result()))
             # abort() sends nothing; close() would send an SSH message ahead of the version banner.
             conn.abort()
             return
@@ -133,6 +137,8 @@ class HoneySSHServer(asyncssh.SSHServer):
             log.info(f"[SSH] Creating scan event task for {self.client.peer.ip}")
             task = asyncio.create_task(self._log_scan_event())
             task.add_done_callback(self._log_scan_error_handler)
+            self._scan_tasks.add(task)
+            task.add_done_callback(self._scan_tasks.discard)
         else:
             log.info(f"[SSH] NOT logging scan event because auth_activity_detected=True")
         if self._slot_held:
@@ -148,16 +154,18 @@ class HoneySSHServer(asyncssh.SSHServer):
 
     @classmethod
     async def close_all_sessions(cls):
-        if not cls._all_connections:
-            return
-        log.info(f"[SSH] Force-closing {len(cls._all_connections)} sessions...")
-        for conn in list(cls._all_connections):
-            conn.close()
-        await asyncio.gather(*[c.wait_closed() for c in cls._all_connections], return_exceptions=True)
+        if cls._all_connections:
+            log.info(f"[SSH] Force-closing {len(cls._all_connections)} sessions...")
+            for conn in list(cls._all_connections):
+                conn.close()
+            await asyncio.gather(*[c.wait_closed() for c in cls._all_connections], return_exceptions=True)
+        # Connections that never logged in are stored once they have closed.
+        if cls._scan_tasks:
+            await asyncio.wait(cls._scan_tasks, timeout=2.0)
 
     async def _log_scan_event(self):
         try:
-            await self.client.record_scan()
+            await self.client.record_scan(await self._aggressive)
         except Exception as e:
             log.error(
                 f"[SSH] Exception in _log_scan_event: {e}", exc_info=True)

@@ -2,6 +2,7 @@ import asyncio
 import random
 import time
 from collections import OrderedDict
+from dataclasses import dataclass, field
 
 from app.config import BRUTE_MIN, BRUTE_MAX, AUTH_RETENTION_PERIOD, MAX_TRACKED_IPS
 
@@ -9,6 +10,20 @@ from app.config import BRUTE_MIN, BRUTE_MAX, AUTH_RETENTION_PERIOD, MAX_TRACKED_
 MAX_USERNAMES_PER_IP = 20
 MAX_CONN_TIMES_PER_IP = 20
 MAX_SWEEP_INTERVAL = 60
+# Seconds during which the scanning connections from one IP are counted in the same row.
+SCAN_WINDOW = 600
+
+
+@dataclass(eq=False)
+class ScanWindow:
+    """The connections from one IP that did not try to log in, during one window."""
+    started: float
+    connections: int = 0
+    aggressive: bool = False
+    # The row that stores them, once there is one. The lock is held while it is written.
+    row_id: int | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
 
 class AuthManager:
     def __init__(self):
@@ -21,7 +36,7 @@ class AuthManager:
         self._last_seen = OrderedDict()
         self._cleanup_task = asyncio.create_task(self._periodic_cleanup())
         self._conn_history = {}
-        self._last_scan_log = {}
+        self._scans = {}
 
     def _touch(self, ip: str, now: float):
         """Record that ip was seen. If that overfills the table, forget the IP unseen longest."""
@@ -50,7 +65,7 @@ class AuthManager:
         self._last_seen.pop(ip, None)
         self._granted.discard(ip)
         self._conn_history.pop(ip, None)
-        self._last_scan_log.pop(ip, None)
+        self._scans.pop(ip, None)
 
     async def register_attempt(self, ip: str, username:str):
         async with self._lock:
@@ -129,12 +144,13 @@ class AuthManager:
 
             return len(self._conn_history[ip]) > 6
 
-    async def should_log_scan(self, ip: str) -> bool:
-        async with self._lock:
-            now = time.time()
-            self._touch(ip, now)
-            last_log = self._last_scan_log.get(ip, 0)
-            if now - last_log > 600:
-                self._last_scan_log[ip] = now
-                return True
-            return False
+    def count_scan(self, ip: str, aggressive: bool) -> ScanWindow:
+        """Count a connection that did not try to log in and return the window it belongs to."""
+        now = time.time()
+        self._touch(ip, now)
+        window = self._scans.get(ip)
+        if window is None or now - window.started > SCAN_WINDOW:
+            window = self._scans[ip] = ScanWindow(started=now)
+        window.connections += 1
+        window.aggressive = window.aggressive or aggressive
+        return window

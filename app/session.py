@@ -3,13 +3,14 @@
 The protocols own their connections. Nothing here writes to a client or closes anything, and a failed
 write raises, as each protocol reacts to that in its own way.
 """
+import asyncio
 import time
-from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Protocol
 
-from app.auth_manager import AuthManager
+from app.auth_manager import AuthManager, ScanWindow
 from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
 from app.fake_shell import FakeShell
@@ -20,8 +21,13 @@ from app.utils import Classification, EventType, SupportedProtocols, classify_at
 class EventStore(Protocol):
     async def log_event(self, *, timestamp: str, src_ip: str, src_port: int, dst_port: int,
                         protocol: SupportedProtocols, event_type: EventType, raw: str, parsed: str,
-                        classification: Classification, confidence: float, details: str, headers: str) -> None: ...
+                        classification: Classification, confidence: float, details: str, headers: str) -> int: ...
 
+    async def update_details(self, row_id: int, details: str) -> None: ...
+
+
+# Seconds by which a scan row may lag behind the connections that were refused.
+SCAN_UPDATE_DELAY = 1
 
 # Sent after a login, with "\n" for every line end.
 WELCOME_BANNER = (
@@ -45,23 +51,19 @@ class ProtocolProfile:
     protocol: SupportedProtocols
     # Whether auth_granted rows store the number of attempts and the threshold.
     grant_details: bool
-    # Whether a scan counts its connection once more before the row is written.
-    scan_counted_again: bool
-    # The details of a scan row, given whether that extra count found the address aggressive.
-    scan_details: Callable[[bool], dict]
+    # What the details of a scan row hold besides the connection count and frequency.
+    scan_details: dict[str, str]
 
 
 SSH_PROFILE = ProtocolProfile(
     SupportedProtocols.SSH,
     grant_details=True,
-    scan_counted_again=False,
-    scan_details=lambda aggressive: {"tool": "nmap_likely"},
+    scan_details={"tool": "nmap_likely"},
 )
 TELNET_PROFILE = ProtocolProfile(
     SupportedProtocols.TELNET,
     grant_details=False,
-    scan_counted_again=True,
-    scan_details=lambda aggressive: {"conn_frequency": "high" if aggressive else "low"},
+    scan_details={},
 )
 
 
@@ -85,9 +87,58 @@ class SessionService:
         self.store = store
         self.auth_manager = auth_manager
         self.profile = profile
+        # Scan windows with refused connections that a waiting task is going to write.
+        self._waiting: set[ScanWindow] = set()
+        self._scan_writes: set[asyncio.Task] = set()
+        self._closing = asyncio.Event()
 
     def open(self, peer: Peer) -> "ClientSession":
         return ClientSession(self, peer)
+
+    def count_refused(self, ip: str, aggressive: bool):
+        """Count a connection that was refused, which never got the chance to log in.
+
+        It does not create a row. An existing row is updated a little later, once for all the refusals
+        until then, so that a flood of them is not a flood of writes.
+        """
+        if ip == UNKNOWN:
+            return
+        window = self.auth_manager.count_scan(ip, aggressive)
+        # Without a row, the count goes into the one that the next scan from this address creates.
+        if window.row_id is None or window in self._waiting:
+            return
+        self._waiting.add(window)
+        task = asyncio.create_task(self._update_scan_later(window))
+        self._scan_writes.add(task)
+        task.add_done_callback(self._scan_writes.discard)
+
+    async def close(self):
+        """Write the scan counts that are still waiting."""
+        self._closing.set()
+        await asyncio.gather(*self._scan_writes)
+
+    async def _update_scan_later(self, window: ScanWindow):
+        with suppress(TimeoutError):
+            await asyncio.wait_for(self._closing.wait(), SCAN_UPDATE_DELAY)
+        # A refusal from here on may miss this write, so it has to schedule another.
+        self._waiting.discard(window)
+        try:
+            async with window.lock:
+                await self.update_scan(window)
+        except Exception as e:
+            log.error("[%s] Failed to update a scan row: %s", self.profile.protocol.name, e)
+
+    async def update_scan(self, window: ScanWindow):
+        """Bring the row of a window up to date. The caller holds the window's lock."""
+        assert window.row_id is not None
+        await self.store.update_details(window.row_id, to_json(self.scan_details(window)))
+
+    def scan_details(self, window: ScanWindow) -> dict:
+        return {
+            **self.profile.scan_details,
+            "connections": window.connections,
+            "conn_frequency": "high" if window.aggressive else "low",
+        }
 
 
 class ClientSession:
@@ -160,24 +211,26 @@ class ClientSession:
             return CommandResult(Outcome.EXIT)
         return CommandResult(Outcome.OUTPUT, output)
 
-    async def record_scan(self):
-        """Store a connection that ended without a login, unless one from its address was stored lately."""
+    async def record_scan(self, aggressive: bool):
+        """Count a connection that ended without a login in the scan row of its address.
+
+        aggressive says whether it arrived as part of a burst.
+        """
         ip = self.peer.ip
         if ip == UNKNOWN:
             log.info("[%s] Scan event skipped: peer IP is UNKNOWN", self._tag)
             return
 
-        auth, profile = self.service.auth_manager, self.service.profile
-        aggressive = profile.scan_counted_again and await auth.check_aggressive_scan(ip)
-        if not await auth.should_log_scan(ip):
-            log.info("[%s] Scan event filtered by rate limit for %s", self._tag, ip)
-            return
-
+        window = self.service.auth_manager.count_scan(ip, aggressive)
         log.info("[%s] Detected SCAN/PROBE from %s (Disconnect without auth)", self._tag, ip)
-        await self._record(EventType.CONNECTION_CLOSED, "Connection closed without auth",
-                           {"reason": "scan_detected"}, Classification.SCANNING,
-                           profile.scan_details(aggressive))
-        log.info("[%s] Scan event logged successfully for %s", self._tag, ip)
+        # Held so that connections ending together create one row.
+        async with window.lock:
+            if window.row_id is None:
+                window.row_id = await self._record(
+                    EventType.CONNECTION_CLOSED, "Connection closed without auth",
+                    {"reason": "scan_detected"}, Classification.SCANNING, self.service.scan_details(window))
+            else:
+                await self.service.update_scan(window)
 
     async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
                             classification: Classification, granted: bool, attempts: int, threshold: int):
@@ -191,9 +244,9 @@ class ClientSession:
         await self._record(granted_event, raw, parsed, Classification.HONEYPOT_GRANT, details)
 
     async def _record(self, event_type: EventType, raw: str, parsed: dict, classification: Classification,
-                      details: dict | None = None):
-        """Store one event. Every row that the service writes goes through here."""
-        await self.service.store.log_event(
+                      details: dict | None = None) -> int:
+        """Store one event and return its row. Every row that the service writes goes through here."""
+        return await self.service.store.log_event(
             timestamp=now_iso(),
             src_ip=self.peer.ip,
             src_port=self.peer.src_port,
