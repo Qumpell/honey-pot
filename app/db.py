@@ -35,7 +35,7 @@ async def _apply_pragmas(conn: aiosqlite.Connection):
 
 async def init_db(db_path: str = DB_PATH):
     global _DB_CONN
-    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
     
     if _DB_CONN is not None:
         return _DB_CONN
