@@ -1,0 +1,50 @@
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+# Existing findings, excluded per file so that the rules still apply elsewhere.
+[tool.ruff.lint.per-file-ignores]
+"app/fake_shell.py" = ["E701", "F541"]
+"app/ssh/ssh_server.py" = ["F541"]
+"app/ssh/ssh_session.py" = ["F541"]
+"app/telnet/telnet_session.py" = ["E722"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["main.py", "check.py", "app", "tests"]
+# app/ has no __init__.py files.
+explicit_package_bases = true
+# Silences the note about unannotated functions in app/ not being checked.
+disable_error_code = ["annotation-unchecked"]
+
+[[tool.mypy.overrides]]
+module = "tests.*"
+check_untyped_defs = true
+
+# Existing findings, excluded per module.
+# The database connection is Optional and used without a check:
+[[tool.mypy.overrides]]
+module = "app.db"
+disable_error_code = ["union-attr"]
+
+# self.shell is set to None in __init__ and assigned a FakeShell later:
+[[tool.mypy.overrides]]
+module = "app.ssh.ssh_session"
+disable_error_code = ["attr-defined"]
+
+# Both of the above, plus empty containers without a type annotation:
+[[tool.mypy.overrides]]
+module = "app.telnet.telnet_session"
+disable_error_code = ["attr-defined", "var-annotated"]
+
+[[tool.mypy.overrides]]
+module = ["app.ssh.ssh_server", "app.telnet.telnet_server"]
+disable_error_code = ["var-annotated"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
