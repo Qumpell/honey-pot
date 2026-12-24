@@ -340,6 +340,17 @@ def test_stored_usernames_are_capped_per_ip(clock):
     assert detect.user_count(IP) == 20
 
 
+def test_usernames_older_than_the_window_are_forgotten_for_that_ip_only(clock):
+    detect = detector()
+    detect.password_attempt(IP, "root", "guess")
+    clock.now += 400
+    detect.password_attempt(OTHER_IP, "admin", "guess")
+
+    clock.now += 201
+
+    assert (detect.user_count(IP), detect.user_count(OTHER_IP)) == (0, 1)
+
+
 @pytest.mark.parametrize("others, caught", [(99, True), (100, False)])
 def test_spraying_is_followed_over_a_hundred_passwords(clock, others, caught):
     """The documented limit: with more other passwords between two uses of one, it is missed."""
