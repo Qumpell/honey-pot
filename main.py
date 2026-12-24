@@ -1,5 +1,6 @@
 import sys
 
+from app.auth_manager import AuthManager
 from app.db import init_db, close_db, set_stats_manager
 from app.db import log_event
 from app.db import query_recent_logs
@@ -50,8 +51,11 @@ async def main():
     set_stats_manager(stats)
     asyncio.create_task(stats.run_background_saver(interval=30))
 
-    ssh_server = await start_ssh_honeypot(port=2222)
-    telnet_server = await start_telnet_honeypot(port=2223)
+    # Created here so that shutdown can stop their cleanup tasks.
+    ssh_auth_manager = AuthManager()
+    telnet_auth_manager = AuthManager()
+    ssh_server = await start_ssh_honeypot(ssh_auth_manager, port=2222)
+    telnet_server = await start_telnet_honeypot(telnet_auth_manager, port=2223)
     log.info("Honeypot running. SSH on 2222, Telnet on 2223. Ctrl+C to stop.")
 
     stop_event = asyncio.Event()
@@ -78,10 +82,12 @@ async def main():
             log.error(f"SSH stop error: {e}")
 
         try:
-            await telnet_server.auth_manager.close_cleaning_task()
             await asyncio.wait_for(telnet_server.stop(), timeout=3.0)
         except Exception as e:
             log.error(f"Telnet stop error: {e}")
+
+        await ssh_auth_manager.close_cleaning_task()
+        await telnet_auth_manager.close_cleaning_task()
 
         log.info("[SHUTDOWN] Flushing final stats to database...")
         try:
