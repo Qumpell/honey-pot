@@ -1,0 +1,209 @@
+"""What SSH and Telnet do the same way: decide on logins and scans, run commands and store what clients do.
+
+The protocols own their connections. Nothing here writes to a client or closes anything, and a failed
+write raises, as each protocol reacts to that in its own way.
+"""
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum, auto
+from typing import Protocol
+
+from app.auth_manager import AuthManager
+from app.command_classifier import classify_command
+from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
+from app.fake_shell import FakeShell
+from app.utils import Classification, EventType, SupportedProtocols, classify_attempt, classify_pubkey_attempt, \
+    UNKNOWN, hash_secret, log, now_iso, sanitize_identity, sanitize_input, to_json
+
+
+class EventStore(Protocol):
+    async def log_event(self, *, timestamp: str, src_ip: str, src_port: int, dst_port: int,
+                        protocol: SupportedProtocols, event_type: EventType, raw: str, parsed: str,
+                        classification: Classification, confidence: float, details: str, headers: str) -> None: ...
+
+
+# Sent after a login, with "\n" for every line end.
+WELCOME_BANNER = (
+    "\nWelcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-89-generic x86_64)\n\n"
+    " * Documentation:  https://help.ubuntu.com\n"
+    " * Management:     https://landscape.canonical.com\n"
+    " * Support:        https://ubuntu.com/advantage\n"
+)
+
+
+@dataclass(frozen=True)
+class Peer:
+    ip: str
+    src_port: int
+    dst_port: int
+
+
+@dataclass(frozen=True)
+class ProtocolProfile:
+    """Where one protocol differs from the other in what is stored."""
+    protocol: SupportedProtocols
+    # Whether auth_granted rows store the number of attempts and the threshold.
+    grant_details: bool
+    # Whether a scan counts its connection once more before the row is written.
+    scan_counted_again: bool
+    # The details of a scan row, given whether that extra count found the address aggressive.
+    scan_details: Callable[[bool], dict]
+
+
+SSH_PROFILE = ProtocolProfile(
+    SupportedProtocols.SSH,
+    grant_details=True,
+    scan_counted_again=False,
+    scan_details=lambda aggressive: {"tool": "nmap_likely"},
+)
+TELNET_PROFILE = ProtocolProfile(
+    SupportedProtocols.TELNET,
+    grant_details=False,
+    scan_counted_again=True,
+    scan_details=lambda aggressive: {"conn_frequency": "high" if aggressive else "low"},
+)
+
+
+class Outcome(Enum):
+    BLANK = auto()  # nothing was entered
+    OUTPUT = auto()  # a command ran
+    EXIT = auto()  # a command ran that ends the shell
+    LIMIT = auto()  # one command too many: nothing was stored or run
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    outcome: Outcome
+    output: str = ""
+
+
+class SessionService:
+    """One per protocol."""
+
+    def __init__(self, store: EventStore, auth_manager: AuthManager, profile: ProtocolProfile):
+        self.store = store
+        self.auth_manager = auth_manager
+        self.profile = profile
+
+    def open(self, peer: Peer) -> "ClientSession":
+        return ClientSession(self, peer)
+
+
+class ClientSession:
+    """What is known about one connection."""
+
+    def __init__(self, service: SessionService, peer: Peer):
+        self.service = service
+        self.peer = peer
+        self.start_time = time.time()
+        # Counted for the whole connection, so that a new channel does not start over.
+        self.command_count = 0
+
+    @property
+    def _tag(self) -> str:
+        return self.service.profile.protocol.name
+
+    async def password_attempt(self, username: str, password: str) -> bool:
+        """Store a password login and return whether it was granted."""
+        name = sanitize_identity(username)
+        password_hash = hash_secret(password)
+        log.info("[%s] Password attempt user='%s' pass='<redacted>' (len=%d)",
+                 self._tag, name, len(password) if password else 0)
+
+        auth = self.service.auth_manager
+        granted, attempts, threshold = await auth.register_attempt(self.peer.ip, name)
+        classification = classify_attempt(username, password, self.start_time, auth.get_user_count(self.peer.ip))
+
+        await self._record_login(
+            EventType.AUTH_ATTEMPT, EventType.AUTH_GRANTED, f"{name}:{password_hash}",
+            {"username": name, "password_hash": password_hash}, classification, granted, attempts, threshold)
+        return granted
+
+    async def public_key_attempt(self, username: str, fingerprint: str) -> bool:
+        """Store a public-key login and return whether it was granted."""
+        name = sanitize_identity(username)
+
+        auth = self.service.auth_manager
+        granted, attempts, threshold = await auth.register_attempt(self.peer.ip, name)
+        classification = classify_pubkey_attempt(username, auth.get_user_count(self.peer.ip))
+
+        log.info("[%s] Public key attempt user='%s' key='%s'", self._tag, name, fingerprint)
+
+        await self._record_login(
+            EventType.AUTH_ATTEMPT_PUBKEY, EventType.AUTH_GRANTED_PUBKEY, f"{name}:{fingerprint}",
+            {"username": name, "pub_key": fingerprint}, classification, granted, attempts, threshold)
+        return granted
+
+    def open_shell(self, username: str) -> FakeShell | None:
+        """A fake shell, if the client's address has been granted one."""
+        if not self.service.auth_manager.is_granted(self.peer.ip):
+            return None
+        return FakeShell(log, username=username)
+
+    async def run_command(self, shell: FakeShell, raw_line: str) -> CommandResult:
+        """Store a line that was entered and run it in the fake shell."""
+        line = sanitize_input(raw_line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
+        if not line:
+            return CommandResult(Outcome.BLANK)
+
+        self.command_count += 1
+        log.info("[%s] Command received (len=%d count=%d)", self._tag, len(line), self.command_count)
+        if self.command_count > MAX_COMMANDS_PER_SESSION:
+            return CommandResult(Outcome.LIMIT)
+
+        verdict = classify_command(line)
+        await self._record(EventType.COMMAND, line, {"cmd": line}, verdict.classification, verdict.details())
+
+        output = shell.handle_line(line)
+        if output == "__EXIT__":
+            return CommandResult(Outcome.EXIT)
+        return CommandResult(Outcome.OUTPUT, output)
+
+    async def record_scan(self):
+        """Store a connection that ended without a login, unless one from its address was stored lately."""
+        ip = self.peer.ip
+        if ip == UNKNOWN:
+            log.info("[%s] Scan event skipped: peer IP is UNKNOWN", self._tag)
+            return
+
+        auth, profile = self.service.auth_manager, self.service.profile
+        aggressive = profile.scan_counted_again and await auth.check_aggressive_scan(ip)
+        if not await auth.should_log_scan(ip):
+            log.info("[%s] Scan event filtered by rate limit for %s", self._tag, ip)
+            return
+
+        log.info("[%s] Detected SCAN/PROBE from %s (Disconnect without auth)", self._tag, ip)
+        await self._record(EventType.CONNECTION_CLOSED, "Connection closed without auth",
+                           {"reason": "scan_detected"}, Classification.SCANNING,
+                           profile.scan_details(aggressive))
+        log.info("[%s] Scan event logged successfully for %s", self._tag, ip)
+
+    async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
+                            classification: Classification, granted: bool, attempts: int, threshold: int):
+        await self._record(attempt_event, raw, parsed, classification)
+
+        if not granted:
+            return
+
+        log.info("[%s] Granting fake shell to %s (%d/%d)", self._tag, self.peer.ip, attempts, threshold)
+        details = {"attempts": attempts, "threshold": threshold} if self.service.profile.grant_details else {}
+        await self._record(granted_event, raw, parsed, Classification.HONEYPOT_GRANT, details)
+
+    async def _record(self, event_type: EventType, raw: str, parsed: dict, classification: Classification,
+                      details: dict | None = None):
+        """Store one event. Every row that the service writes goes through here."""
+        await self.service.store.log_event(
+            timestamp=now_iso(),
+            src_ip=self.peer.ip,
+            src_port=self.peer.src_port,
+            dst_port=self.peer.dst_port,
+            protocol=self.service.profile.protocol,
+            event_type=event_type,
+            raw=raw,
+            parsed=to_json(parsed),
+            classification=classification,
+            confidence=1.0,
+            details=to_json(details or {}),
+            headers="{}",
+        )

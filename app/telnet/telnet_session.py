@@ -1,97 +1,24 @@
 import asyncio
 import codecs
 import random
-import time
 from contextlib import suppress
 
-from app.auth_manager import AuthManager
-from app.command_classifier import classify_command
-from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, \
-    MAX_SESSION_DURATION
-from app.db import log_event, PROM_SESSION_GAUGE
-from app.fake_shell import FakeShell
+from app.config import MAX_COMMAND_LENGTH, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, MAX_SESSION_DURATION
+from app.db import PROM_SESSION_GAUGE
 from app.limits import ConnectionDeadline
-from app.utils import now_iso, log, sanitize_input, EventType, SupportedProtocols, to_json, sanitize_identity, \
-    hash_secret, Classification, UNKNOWN, classify_attempt
+from app.session import ClientSession, Outcome, WELCOME_BANNER
+from app.utils import log, sanitize_input, SupportedProtocols
 
 
 # Seconds a closing connection gets to take the remaining output before it is aborted.
 CLOSE_GRACE = 2
 
 
-class HoneyTelnetAuthHandler:
-    def __init__(self, auth_manager: AuthManager, peer_info):
-        self.auth_manager = auth_manager
-        self.peer_info = peer_info
-
-    async def authenticate(self, username, password, start_time):
-        sanitized_username = sanitize_identity(username)
-        password_hash = hash_secret(password)
-        log.info(
-            "[TELNET] Password attempt user='%s' pass='<redacted>' (len=%d)",
-            sanitized_username,
-            len(password) if password else 0,
-        )
-
-        parsed = to_json({
-            "username": sanitized_username,
-            "password_hash": password_hash,
-        })
-
-        granted, attempts, threshold = await self.auth_manager.register_attempt(self.peer_info["ip"], sanitized_username)
-        unique_users = self.auth_manager.get_user_count(self.peer_info["ip"])
-        classification = classify_attempt(username, password, start_time, unique_users)
-
-        await log_event(
-            timestamp=now_iso(),
-            src_ip=self.peer_info["ip"],
-            src_port=self.peer_info["src_port"],
-            dst_port=self.peer_info["dst_port"],
-            protocol=SupportedProtocols.TELNET,
-            event_type=EventType.AUTH_ATTEMPT,
-            raw=f"{sanitized_username}:{password_hash}",
-            parsed=parsed,
-            classification=classification,
-            confidence=1.0,
-            details="{}",
-            headers="{}",
-        )
-
-        if granted:
-            log.info(
-                "[TELNET] Granting fake shell to %s after %d/%d attempts",
-                self.peer_info["ip"],
-                attempts,
-                threshold,
-            )
-
-            await log_event(
-                timestamp=now_iso(),
-                src_ip=self.peer_info["ip"],
-                src_port=self.peer_info["src_port"],
-                dst_port=self.peer_info["dst_port"],
-                protocol=SupportedProtocols.TELNET,
-                event_type=EventType.AUTH_GRANTED,
-                raw=f"{sanitized_username}:{password_hash}",
-                parsed=parsed,
-                classification=Classification.HONEYPOT_GRANT,
-                confidence=1.0,
-                details="{}",
-                headers="{}",
-            )
-            return True
-        else:
-            return False
-
-
 class HoneyTelnetSession:
-    def __init__(self, reader, writer, peer_info, auth_manager: AuthManager):
+    def __init__(self, reader, writer, client: ClientSession):
         self.reader = reader
         self.writer = writer
-        self.peer_info = peer_info
-        self.auth_manager = auth_manager
-        self.auth_handler = HoneyTelnetAuthHandler(auth_manager, peer_info)
-        self._cmd_count = 0
+        self.client = client
         self._deadline = None
         self._expired = False
         self._history = []
@@ -103,10 +30,9 @@ class HoneyTelnetSession:
         self._prompt = ""
         self._closed = False
         self.auth_activity_detected = False
-        self.start_time = time.time()
 
     def _expire(self, reason: str):
-        log.info("[TELNET] Closing connection from %s: %s", self.peer_info["ip"], reason)
+        log.info("[TELNET] Closing connection from %s: %s", self.client.peer.ip, reason)
         self._expired = True
         self._write("\r\nSession timed out. Closing connection.\r\n")
         self._start_close()
@@ -197,16 +123,14 @@ class HoneyTelnetSession:
             if password is None:
                 return False
 
-            await self.auth_handler.authenticate(username, password, self.start_time)
+            await self.client.password_attempt(username, password)
 
-            if self.auth_manager.is_granted(self.peer_info["ip"]):
-                self.shell = FakeShell(log, username=username)
+            # Not the result of this attempt: another connection from the address may have earned the grant.
+            self.shell = self.client.open_shell(username)
+            if self.shell:
                 self._prompt = self.shell.get_prompt()
-                self._write("\n")
-                self._write("Welcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-89-generic x86_64)\n\n")
-                self._write(" * Documentation:  https://help.ubuntu.com\n")
-                self._write(" * Management:     https://landscape.canonical.com\n")
-                self._write(" * Support:        https://ubuntu.com/advantage\n\n")
+                # Telnet leaves a blank line before the prompt.
+                self._write(WELCOME_BANNER + "\n")
                 self._write(self._prompt)
                 return True
 
@@ -216,47 +140,24 @@ class HoneyTelnetSession:
         return False
 
     async def _handle_command(self, line: str):
-        line = sanitize_input(line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
-        if not line:
-            self._prompt = self.shell.get_prompt()
-            self._write(self._prompt)
-            # Nothing else here waits, so a run of blank lines would hold up every other client.
-            await asyncio.sleep(0)
-            return True
+        """Run one line. False means that the connection is over."""
+        assert self.shell is not None  # login gave the session one
+        result = await self.client.run_command(self.shell, line)
 
-        self._cmd_count += 1
-        log.info(f"[TELNET] Command received (len={len(line)} count={self._cmd_count})")
-
-        if self._cmd_count > MAX_COMMANDS_PER_SESSION:
+        if result.outcome is Outcome.LIMIT:
             self._write("\r\nSession command limit reached. Goodbye.\r\n")
             return False
-
-        verdict = classify_command(line)
-        await log_event(
-            timestamp=now_iso(),
-            src_ip=self.peer_info["ip"],
-            src_port=self.peer_info["src_port"],
-            dst_port=self.peer_info["dst_port"],
-            protocol=SupportedProtocols.TELNET,
-            event_type=EventType.COMMAND,
-            raw=line,
-            parsed=to_json({"cmd": line}),
-            classification=verdict.classification,
-            confidence=1.0,
-            details=to_json(verdict.details()),
-            headers="{}",
-        )
-
-        res = self.shell.handle_line(line)
-
-        if res == "__EXIT__":
+        if result.outcome is Outcome.EXIT:
             self._write("\r\nlogout\r\n")
             return False
 
         self._prompt = self.shell.get_prompt()
-        if res:
-            self._write(res)
+        if result.output:
+            self._write(result.output)
         self._write(self._prompt)
+        if result.outcome is Outcome.BLANK:
+            # Nothing else here waits, so a run of blank lines would hold up every other client.
+            await asyncio.sleep(0)
         return True
 
     async def run(self):
@@ -285,7 +186,7 @@ class HoneyTelnetSession:
             log.error(f"[TELNET] Session error: {e}")
         finally:
             if not self.auth_activity_detected:
-                await self._log_scan_event()
+                await self.client.record_scan()
             PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
             self._deadline.cancel()
             await self._close()
@@ -385,29 +286,3 @@ class HoneyTelnetSession:
         except UnicodeDecodeError:
             pass
         return line_buffer
-
-    async def _log_scan_event(self):
-        if self.peer_info["ip"] == UNKNOWN:
-            return
-
-        is_aggressive = await self.auth_manager.check_aggressive_scan(self.peer_info["ip"])
-        if await self.auth_manager.should_log_scan(self.peer_info["ip"]):
-            detail_msg = "aggressive_nmap_style" if is_aggressive else "single_connection_probe"
-            log.info(f"[SCAN] Detected {detail_msg} from {self.peer_info['ip']}")
-
-            await log_event(
-                timestamp=now_iso(),
-                src_ip=self.peer_info["ip"],
-                src_port=self.peer_info["src_port"],
-                dst_port=self.peer_info["dst_port"],
-                protocol=SupportedProtocols.TELNET,
-                event_type=EventType.CONNECTION_CLOSED,
-                raw="Connection closed without auth",
-                parsed=to_json({"reason": "scan_detected"}),
-                classification=Classification.SCANNING,
-                confidence=1.0,
-                details=to_json({"conn_frequency": "high" if is_aggressive else "low"}),
-                headers="{}"
-            )
-        else:
-            log.info(f"[TELNET] Scan event filtered by rate limit for {self.peer_info['ip']}")

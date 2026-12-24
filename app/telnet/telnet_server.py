@@ -1,13 +1,13 @@
 import asyncio
 
-from app.auth_manager import AuthManager
 from app.limits import ConnectionLimiter
+from app.session import Peer, SessionService
 from app.telnet.telnet_session import HoneyTelnetSession
 from app.utils import log, UNKNOWN
 
 class HoneyTelnetServer:
-    def __init__(self, auth_manager: AuthManager, limiter: ConnectionLimiter | None = None):
-        self.auth_manager = auth_manager
+    def __init__(self, service: SessionService, limiter: ConnectionLimiter | None = None):
+        self.service = service
         self.limiter = limiter or ConnectionLimiter.from_config("TELNET")
         self.server = None
         self.sessions = set()
@@ -51,24 +51,23 @@ class HoneyTelnetServer:
     async def _handle_connection(self, reader, writer):
         peer = writer.get_extra_info("peername")
         sock = writer.get_extra_info("sockname")
-        peer_info = {
-            "ip": peer[0] if peer else UNKNOWN,
-            "src_port": peer[1] if peer and len(peer) > 1 else 0,
-            "dst_port": sock[1] if sock and len(sock) > 1 else 0,
-        }
-        await self.auth_manager.check_aggressive_scan(peer_info['ip'])
+        peer_info = Peer(
+            ip=peer[0] if peer else UNKNOWN,
+            src_port=peer[1] if peer and len(peer) > 1 else 0,
+            dst_port=sock[1] if sock and len(sock) > 1 else 0,
+        )
+        await self.service.auth_manager.check_aggressive_scan(peer_info.ip)
 
-        if not self.limiter.acquire(peer_info['ip']):
+        if not self.limiter.acquire(peer_info.ip):
             writer.transport.abort()
             return
 
-        log.info(f"[TELNET] New connection from {peer_info['ip']}:{peer_info['src_port']}")
+        log.info(f"[TELNET] New connection from {peer_info.ip}:{peer_info.src_port}")
 
         session = HoneyTelnetSession(
             reader=reader,
             writer=writer,
-            peer_info=peer_info,
-            auth_manager=self.auth_manager
+            client=self.service.open(peer_info)
         )
         self.sessions.add(session)
 
@@ -78,5 +77,5 @@ class HoneyTelnetServer:
             log.error(f"[TELNET] Session error: {e}")
         finally:
             self.sessions.discard(session)
-            self.limiter.release(peer_info['ip'])
-            log.info(f"[TELNET] Connection closed for {peer_info['ip']}:{peer_info['src_port']}")
+            self.limiter.release(peer_info.ip)
+            log.info(f"[TELNET] Connection closed for {peer_info.ip}:{peer_info.src_port}")

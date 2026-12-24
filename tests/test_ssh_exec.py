@@ -6,7 +6,8 @@ import asyncssh
 import pytest
 from asyncssh.packet import String
 
-from app.ssh import ssh_session
+from app import session
+from app.utils import EventType
 from tests.helpers import TIMEOUT, USERNAME, connect_ssh, logged_commands
 
 UNAME_A = "Linux ubuntu 5.15.0-89-generic"
@@ -17,16 +18,17 @@ async def run(conn, command, **kwargs):
 
 
 @pytest.fixture
-def log_gate(monkeypatch):
-    """Hold every event back until the returned event is set, so a command stays unfinished."""
+def log_gate(database, monkeypatch):
+    """Hold command events back until the returned event is set, so a command stays unfinished."""
     gate = asyncio.Event()
-    log_event = ssh_session.log_event
+    log_event = database.log_event
 
     async def held_back(**event):
-        await gate.wait()
+        if event["event_type"] is EventType.COMMAND:
+            await gate.wait()
         await log_event(**event)
 
-    monkeypatch.setattr(ssh_session, "log_event", held_back)
+    monkeypatch.setattr(database, "log_event", held_back)
     return gate
 
 
@@ -111,7 +113,7 @@ async def test_exit_ends_the_channel_and_not_the_connection(start_server, databa
 
 
 async def test_exec_requests_share_the_command_limit(start_server, database, monkeypatch):
-    monkeypatch.setattr(ssh_session, "MAX_COMMANDS_PER_SESSION", 3)
+    monkeypatch.setattr(session, "MAX_COMMANDS_PER_SESSION", 3)
     port = await start_server()
 
     async with connect_ssh(port) as conn:
@@ -124,7 +126,7 @@ async def test_exec_requests_share_the_command_limit(start_server, database, mon
 
 
 async def test_lines_of_one_exec_request_count_toward_the_limit(start_server, database, monkeypatch):
-    monkeypatch.setattr(ssh_session, "MAX_COMMANDS_PER_SESSION", 3)
+    monkeypatch.setattr(session, "MAX_COMMANDS_PER_SESSION", 3)
     port = await start_server()
 
     async with connect_ssh(port) as conn:
@@ -140,7 +142,7 @@ async def test_a_long_command_is_cut_like_a_typed_one(start_server, database):
     async with connect_ssh(port) as conn:
         await run(conn, "A" * 100_000)
 
-    assert await logged_commands(database) == ["A" * ssh_session.MAX_COMMAND_LENGTH]
+    assert await logged_commands(database) == ["A" * session.MAX_COMMAND_LENGTH]
 
 
 async def test_a_blank_command_is_not_logged(start_server, database):

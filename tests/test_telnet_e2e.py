@@ -21,8 +21,8 @@ PROMPT_END = b"$ "
 
 
 @pytest.fixture
-async def telnet_server(database, auth_manager, grant_on_second_attempt):
-    server = HoneyTelnetServer(auth_manager=auth_manager)
+async def telnet_server(telnet_service, grant_on_second_attempt):
+    server = HoneyTelnetServer(service=telnet_service)
     await server.start(host=LOOPBACK, port=0)
     yield server
     await server.stop()

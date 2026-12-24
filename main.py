@@ -1,9 +1,9 @@
 import sys
 
 from app.auth_manager import AuthManager
-from app.db import init_db, close_db, set_stats_manager
-from app.db import log_event
-from app.db import query_recent_logs
+from app.db import Database
+from app.recorder import EventRecorder
+from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService
 from app.ssh.ssh_server import HoneySSHServer
 from app.stats import StatsManager
 from app.utils import now_iso, log, SupportedProtocols, EventType, Classification
@@ -16,17 +16,19 @@ shutdown_event = asyncio.Event()
 
 
 async def test_db():
+    database = Database()
     try:
         print("Initializing database and logging a test event...")
-        await init_db()
+        await database.open()
         ts = now_iso()
-        await log_event(ts, src_ip="127.0.0.1", src_port=55555, dst_port=2222,
-                        protocol=SupportedProtocols.SSH, event_type=EventType.AUTH_ATTEMPT,
-                        raw="root:password123", parsed='{"user":"root"}',
-                        classification=Classification.PASSWORD_GUESS, confidence=0.9,
-                        details='{"failed_attempts": 12}', headers="{}")
+        await EventRecorder(database).log_event(
+            timestamp=ts, src_ip="127.0.0.1", src_port=55555, dst_port=2222,
+            protocol=SupportedProtocols.SSH, event_type=EventType.AUTH_ATTEMPT,
+            raw="root:password123", parsed='{"user":"root"}',
+            classification=Classification.PASSWORD_GUESS, confidence=0.9,
+            details='{"failed_attempts": 12}', headers="{}")
 
-        rows = await query_recent_logs(20)
+        rows = await database.query_recent_logs(20)
         print("\nRecent logs:")
         for r in rows:
             print(r["id"], r["timestamp"], r["protocol"], r["event_type"], r["classification"])
@@ -36,7 +38,7 @@ async def test_db():
 
     finally:
         print("\nDone. Closing DB...")
-        await close_db()
+        await database.close()
 
 async def main():
     try:
@@ -45,17 +47,20 @@ async def main():
     except Exception as e:
         log.error(f"[MONITORING] Failed to start metrics server: {e}")
 
-    await init_db()
-    stats = StatsManager()
+    database = Database()
+    await database.open()
+    stats = StatsManager(database)
     await stats.load_today_stats()
-    set_stats_manager(stats)
+    recorder = EventRecorder(database, stats)
     asyncio.create_task(stats.run_background_saver(interval=30))
 
     # Created here so that shutdown can stop their cleanup tasks.
     ssh_auth_manager = AuthManager()
     telnet_auth_manager = AuthManager()
-    ssh_server = await start_ssh_honeypot(ssh_auth_manager, port=2222)
-    telnet_server = await start_telnet_honeypot(telnet_auth_manager, port=2223)
+    ssh_service = SessionService(recorder, ssh_auth_manager, SSH_PROFILE)
+    telnet_service = SessionService(recorder, telnet_auth_manager, TELNET_PROFILE)
+    ssh_server = await start_ssh_honeypot(ssh_service, port=2222)
+    telnet_server = await start_telnet_honeypot(telnet_service, port=2223)
     log.info("Honeypot running. SSH on 2222, Telnet on 2223. Ctrl+C to stop.")
 
     stop_event = asyncio.Event()
@@ -95,7 +100,7 @@ async def main():
         except Exception as e:
             log.error(f"Final stats flush error: {e}")
 
-        await close_db()
+        await database.close()
         print("[SHUTDOWN] Cleanup complete. Exit.")
 
 

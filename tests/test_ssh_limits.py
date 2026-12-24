@@ -3,6 +3,7 @@ import asyncio
 import asyncssh
 import pytest
 
+from app import session
 from app.limits import ConnectionLimiter
 from app.ssh import ssh_server, ssh_session
 from tests.helpers import (
@@ -17,7 +18,7 @@ from tests.helpers import (
 
 
 async def test_no_command_is_accepted_after_the_command_limit(start_server, database, monkeypatch):
-    monkeypatch.setattr(ssh_session, "MAX_COMMANDS_PER_SESSION", 3)
+    monkeypatch.setattr(session, "MAX_COMMANDS_PER_SESSION", 3)
     port = await start_server()
 
     async with connect_ssh(port) as conn:
@@ -40,7 +41,7 @@ async def test_nothing_after_exit_is_run(start_server, database):
 
 
 async def test_new_channels_do_not_reset_the_command_limit(start_server, database, monkeypatch):
-    monkeypatch.setattr(ssh_session, "MAX_COMMANDS_PER_SESSION", 3)
+    monkeypatch.setattr(session, "MAX_COMMANDS_PER_SESSION", 3)
     port = await start_server()
 
     async with connect_ssh(port) as conn:
@@ -225,7 +226,7 @@ async def test_a_large_script_is_recorded_up_to_the_command_limit(start_server, 
         process.stdin.write("".join(f"{line}\n" for line in script))
         await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
 
-    assert await logged_commands(database) == script[:ssh_session.MAX_COMMANDS_PER_SESSION]
+    assert await logged_commands(database) == script[:session.MAX_COMMANDS_PER_SESSION]
 
 
 async def test_blank_lines_in_front_do_not_hide_commands(start_server, database, monkeypatch):

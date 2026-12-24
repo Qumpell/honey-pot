@@ -3,9 +3,9 @@ from pathlib import Path
 
 import asyncssh
 
-from app.auth_manager import AuthManager
 from app.config import HOST_KEY_PATH
 from app.limits import ConnectionLimiter
+from app.session import SessionService
 from app.ssh.ssh_server import HoneySSHServer
 from app.telnet.telnet_server import HoneyTelnetServer
 from app.utils import log
@@ -26,19 +26,19 @@ async def ensure_host_key():
     except PermissionError:
         log.warning(f"[SSH] Could not restrict permissions on {path}, skipping chmod")
 
-async def start_ssh_honeypot(auth_manager: AuthManager, port=2222):
+async def start_ssh_honeypot(service: SessionService, port=2222):
     await ensure_host_key()
     log.info(f"[SSH] Starting fake SSH server on port {port}...")
     # One limiter for all connections: asyncssh makes a HoneySSHServer for each of them.
     limiter = ConnectionLimiter.from_config("SSH")
-    return await listen_ssh(auth_manager, limiter, host="0.0.0.0", port=port)
+    return await listen_ssh(service, limiter, host="0.0.0.0", port=port)
 
-async def listen_ssh(auth_manager: AuthManager, limiter: ConnectionLimiter, host: str, port: int):
+async def listen_ssh(service: SessionService, limiter: ConnectionLimiter, host: str, port: int):
     """Listen for SSH with the honeypot's settings. The host key has to exist already."""
     return await asyncssh.listen(
         host=host,
         port=port,
-        server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
+        server_factory=lambda: HoneySSHServer(service=service, limiter=limiter),
         server_host_keys=[HOST_KEY_PATH],
         encoding='utf-8',
         # A byte that is not UTF-8 is kept as \\xNN. Strict decoding would drop the connection
@@ -46,8 +46,8 @@ async def listen_ssh(auth_manager: AuthManager, limiter: ConnectionLimiter, host
         errors='backslashreplace',
     )
 
-async def start_telnet_honeypot(auth_manager: AuthManager, port=23):
+async def start_telnet_honeypot(service: SessionService, port=23):
     log.info(f"[TELNET] Starting fake Telnet server on port {port}...")
-    server = HoneyTelnetServer(auth_manager=auth_manager)
+    server = HoneyTelnetServer(service=service)
     await server.start(host="0.0.0.0", port=port)
     return server

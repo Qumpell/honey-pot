@@ -3,11 +3,13 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Optional, Dict
 
+from app.db import Database
 from app.utils import log, now_iso
 
 
 class StatsManager:
-    def __init__(self):
+    def __init__(self, database: Database):
+        self._database = database
         self._counts: Dict[str, int] = defaultdict(int)
         self._total = 0
         self._first_seen: Optional[str] = None
@@ -17,9 +19,8 @@ class StatsManager:
         self._dirty = False
 
     async def load_today_stats(self):
-        from app.db import get_daily_summary
         try:
-            data = await get_daily_summary(self._current_day)
+            data = await self._database.get_daily_summary(self._current_day)
             if data:
                 async with self._lock:
                     self._total = data["total"]
@@ -47,12 +48,11 @@ class StatsManager:
             self._dirty = True
 
     async def _flush_internal(self):
-        from app.db import upsert_daily_summary
         if not self._dirty:
             return
 
         try:
-            await upsert_daily_summary(
+            await self._database.upsert_daily_summary(
                 day=self._current_day,
                 counts=dict(self._counts),
                 first_seen=self._first_seen,

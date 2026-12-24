@@ -1,10 +1,14 @@
 import asyncio
+import sqlite3
+from datetime import datetime
 
 import asyncssh
 
 import main
+from app import db
 from app.telnet.telnet_server import HoneyTelnetServer
-from tests.helpers import LOOPBACK, TIMEOUT
+from app.utils import now_iso
+from tests.helpers import GRANTED_PASSWORD, LOOPBACK, TIMEOUT, USERNAME, connect_ssh
 
 
 def cleanup_tasks():
@@ -12,18 +16,30 @@ def cleanup_tasks():
             if getattr(task.get_coro(), "__qualname__", "") == "AuthManager._periodic_cleanup"]
 
 
-async def test_shutdown_stops_both_cleanup_tasks(database, monkeypatch):
+async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monkeypatch):
+    path = str(tmp_path / "main.db")
+    # What an earlier run left in today's summary, which main() has to carry on from.
+    earlier = db.Database(path)
+    today, seen = datetime.now().strftime("%Y-%m-%d"), now_iso()
+    await earlier.upsert_daily_summary(today, {"scanning": 10}, seen, seen, 10)
+    await earlier.close()
+
     started = asyncio.Event()
+    ports = {}
     listen = asyncssh.listen
     start_telnet = HoneyTelnetServer.start
     start_telnet_honeypot = main.start_telnet_honeypot
 
     # main() listens on every interface and fixed ports; keep the test on loopback.
     async def listen_on_loopback(**options):
-        return await listen(**{**options, "host": LOOPBACK, "port": 0})
+        server = await listen(**{**options, "host": LOOPBACK, "port": 0})
+        ports["ssh"] = server.get_port()
+        return server
 
     async def start_telnet_on_loopback(server, host, port):
-        return await start_telnet(server, host=LOOPBACK, port=0)
+        listener = await start_telnet(server, host=LOOPBACK, port=0)
+        ports["telnet"] = listener.sockets[0].getsockname()[1]
+        return listener
 
     async def start_last_server(*args, **options):
         server = await start_telnet_honeypot(*args, **options)
@@ -34,8 +50,9 @@ async def test_shutdown_stops_both_cleanup_tasks(database, monkeypatch):
     monkeypatch.setattr(HoneyTelnetServer, "start", start_telnet_on_loopback)
     monkeypatch.setattr(main, "start_telnet_honeypot", start_last_server)
     monkeypatch.setattr(main, "start_http_server", lambda port: None)
-    # main() registers a stats manager globally; restore the previous one afterwards.
-    monkeypatch.setattr(database, "_STATS_MANAGER", None)
+    monkeypatch.setattr(main, "Database", lambda: db.Database(path))
+    monkeypatch.setattr("app.auth_manager.BRUTE_MIN", 1)
+    monkeypatch.setattr("app.auth_manager.BRUTE_MAX", 1)
 
     app = asyncio.create_task(main.main())
     async with asyncio.timeout(TIMEOUT):
@@ -43,9 +60,28 @@ async def test_shutdown_stops_both_cleanup_tasks(database, monkeypatch):
     running = cleanup_tasks()
     assert len(running) == 2
 
+    async with connect_ssh(ports["ssh"]):
+        pass
+    reader, writer = await asyncio.open_connection(LOOPBACK, ports["telnet"])
+    for line, answer in (("", b"login: "), (f"{USERNAME}\r\n", b"Password: "), (f"{GRANTED_PASSWORD}\r\n", b"$ ")):
+        writer.write(line.encode())
+        await asyncio.wait_for(reader.readuntil(answer), TIMEOUT)
+    writer.close()
+
     # Cancelling main() is what Ctrl+C does under asyncio.run().
     app.cancel()
     async with asyncio.timeout(TIMEOUT):
         await app
 
     assert [task for task in running if not task.done()] == []
+
+    stored = sqlite3.connect(path)
+    try:
+        rows = stored.execute("SELECT protocol, event_type FROM logs ORDER BY id").fetchall()
+        summary = stored.execute("SELECT total_events FROM daily_summary").fetchall()
+    finally:
+        stored.close()
+    assert rows == [(protocol, event) for protocol in ("ssh", "telnet")
+                    for event in ("auth_attempt", "auth_granted")]
+    # The ten from before and the four events above, written out on shutdown.
+    assert summary == [(14,)]

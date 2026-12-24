@@ -3,12 +3,9 @@ import codecs
 
 import asyncssh
 
-from app.auth_manager import AuthManager
-from app.command_classifier import classify_command
-from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
-from app.db import log_event, PROM_SESSION_GAUGE
-from app.fake_shell import FakeShell
-from app.utils import now_iso, log, sanitize_input, EventType, UNKNOWN, SupportedProtocols, to_json
+from app.db import PROM_SESSION_GAUGE
+from app.session import Outcome, WELCOME_BANNER
+from app.utils import log, UNKNOWN, SupportedProtocols
 
 
 # Characters received but not yet processed, above which the connection is closed.
@@ -16,7 +13,7 @@ MAX_PENDING_INPUT = 64 * 1024
 
 
 class HoneySSHSession(asyncssh.SSHServerSession):
-    def __init__(self, conn, auth_manager:AuthManager, server):
+    def __init__(self, conn, server):
         self.conn = conn
         self.server = server
         self._chan = None
@@ -28,7 +25,6 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self._exec_command = None
         # Set by exit: this channel runs nothing more.
         self._exited = False
-        self.auth_manager = auth_manager
         self._process_lock = asyncio.Lock()
 
     def connection_made(self, chan):
@@ -63,7 +59,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         else:
             self._buffer += str(data)
         if len(self._buffer) > MAX_PENDING_INPUT:
-            log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.peer_info["ip"])
+            log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.client.peer.ip)
             self.server.disconnect()
             # What has arrived is still recorded, including a last line that never ended.
             self._buffer += "\n"
@@ -101,65 +97,32 @@ class HoneySSHSession(asyncssh.SSHServerSession):
                     await self._handle_line(raw_line)
 
     async def _handle_line(self, raw_line: str):
-        line = sanitize_input(raw_line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
-        if not line:
+        if not self.shell:
+            log.error("[SSH] Should never happen. FakeShell was not created.")
+            return
+
+        result = await self.server.client.run_command(self.shell, raw_line)
+
+        if result.outcome is Outcome.BLANK:
             self._write(self._prompt)
             # Nothing else here waits, so a run of blank lines would hold up every other client.
             await asyncio.sleep(0)
-            return
-
-        self.server.command_count += 1
-        log.info(f"[SSH] Command received (len={len(line)} count={self.server.command_count})")
-
-        if self.server.command_count > MAX_COMMANDS_PER_SESSION:
+        elif result.outcome is Outcome.LIMIT:
             self._write("\r\nSession command limit reached. Goodbye.\r\n")
             self.server.finish()
             self._chan = None
-            return
-
-        if self.shell:
-            await self._handle_shell_command(line)
-        else:
-            log.error(f"[SSH] Should never happen. FakeShell was not created.")
-
-    async def _log_command(self, line: str):
-        # Kept from the start of the connection: asyncssh no longer knows the address once it is closed.
-        peer = self.server.peer_info
-        verdict = classify_command(line)
-        await log_event(
-            timestamp=now_iso(),
-            src_ip=peer["ip"],
-            src_port=peer["src_port"],
-            dst_port=peer["dst_port"],
-            protocol=SupportedProtocols.SSH,
-            event_type=EventType.COMMAND,
-            raw=line,
-            parsed=to_json({"cmd": line}),
-            classification=verdict.classification,
-            confidence=1.0,
-            details=to_json(verdict.details()),
-            headers="{}",
-        )
-
-    async def _handle_shell_command(self, line: str):
-        await self._log_command(line)
-
-        res = self.shell.handle_line(line)
-        # On a dropped connection the shell is only consulted to notice exit.
-
-        if res == "__EXIT__":
+        elif result.outcome is Outcome.EXIT:
             self._exited = True
             # A single command ends without a word, and _run_exec closes its channel.
             if self._exec_command is None:
                 self._write("\r\nlogout\r\n")
                 self._exit_channel()
-            return
-
-        if res:
-            self._write(res)
-        if self._exec_command is None:
-            self._prompt = self.shell.get_prompt()
-            self._write(self._prompt)
+        else:
+            if result.output:
+                self._write(result.output)
+            if self._exec_command is None:
+                self._prompt = self.shell.get_prompt()
+                self._write(self._prompt)
 
     def _write(self, text: str):
         # Nothing follows a disconnect, even from a command that was still being logged.
@@ -181,14 +144,12 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         if self.shell:
             return False
 
-        ip = self.server.peer_info["ip"]
         username = self.conn.get_extra_info("username") or UNKNOWN
 
-        if not self.auth_manager.is_granted(ip):
+        self.shell = self.server.client.open_shell(username)
+        if not self.shell:
             self._write("\r\nLogin incorrect\r\n")
             return False
-
-        self.shell = FakeShell(log, username=username)
         return True
 
     def exec_requested(self, command):
@@ -209,13 +170,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
             return
 
         self._prompt = self.shell.get_prompt()
-        banner = (
-            "\r\nWelcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-89-generic x86_64)\r\n\r\n"
-            " * Documentation:  https://help.ubuntu.com\r\n"
-            " * Management:     https://landscape.canonical.com\r\n"
-            " * Support:        https://ubuntu.com/advantage\r\n"
-        )
-        self._write(banner)
+        self._write(WELCOME_BANNER)
         self._write(self._prompt)
 
     def eof_received(self):
