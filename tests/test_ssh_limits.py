@@ -5,10 +5,10 @@ import pytest
 
 from app.config import HOST_KEY_PATH
 from app.limits import ConnectionLimiter
-from app.ssh import ssh_session
+from app.ssh import ssh_server, ssh_session
 from app.ssh.ssh_server import HoneySSHServer
 from app.startup import ensure_host_key
-from tests.helpers import LOOPBACK, TIMEOUT, connect_ssh, finish_tasks, open_client, wait_until
+from tests.helpers import LOOPBACK, TIMEOUT, connect_ssh, finish_tasks, wait_until
 
 
 @pytest.fixture
@@ -37,10 +37,12 @@ async def start_server(database, auth_manager, monkeypatch):
         server.close()
         await asyncio.wait_for(server.wait_closed(), TIMEOUT)
     await finish_tasks("HoneySSHSession._process_buffer")
+    await finish_tasks("HoneySSHSession._log_command")
 
 
 async def logged_commands(database):
     await finish_tasks("HoneySSHSession._process_buffer")
+    await finish_tasks("HoneySSHSession._log_command")
     rows = reversed(await database.query_recent_logs(1000))
     return [row["raw"] for row in rows if row["event_type"] == "command"]
 
@@ -96,7 +98,7 @@ def limiter_with(**limit_settings):
     return limiter
 
 
-async def test_connections_over_the_per_ip_limit_are_dropped(start_server, database, auth_manager):
+async def test_connections_over_the_per_ip_limit_are_dropped(start_server, open_client, database, auth_manager):
     limiter = limiter_with(max_per_ip=2)
     port = await start_server(limiter)
 
@@ -113,7 +115,7 @@ async def test_connections_over_the_per_ip_limit_are_dropped(start_server, datab
     assert (await open_client(port)).served
 
 
-async def test_a_burst_cannot_exceed_the_total_limit(start_server):
+async def test_a_burst_cannot_exceed_the_total_limit(start_server, open_client):
     limiter = limiter_with(max_total=3, max_per_ip=0)
     port = await start_server(limiter)
 
@@ -123,7 +125,7 @@ async def test_a_burst_cannot_exceed_the_total_limit(start_server):
     assert limiter.open_connections == 3
 
 
-async def test_connections_over_the_rate_limit_are_dropped(start_server):
+async def test_connections_over_the_rate_limit_are_dropped(start_server, open_client):
     limiter = limiter_with(rate_max=3)
     port = await start_server(limiter)
     served = []
@@ -135,3 +137,104 @@ async def test_connections_over_the_rate_limit_are_dropped(start_server):
         await wait_until(lambda: limiter.open_connections == 0)
 
     assert served == [True, True, True, False, False]
+
+
+@pytest.fixture
+def timeouts(monkeypatch):
+    def set_timeouts(idle=30.0, duration=30.0):
+        monkeypatch.setattr(ssh_server, "SESSION_IDLE_TIMEOUT", idle)
+        monkeypatch.setattr(ssh_server, "MAX_SESSION_DURATION", duration)
+
+    return set_timeouts
+
+
+async def read_until_closed(process):
+    output = ""
+    try:
+        while data := await asyncio.wait_for(process.stdout.read(1024), TIMEOUT):
+            output += data
+    except asyncssh.Error:
+        pass
+    return output
+
+
+async def test_authenticated_connection_without_a_session_times_out(start_server, timeouts):
+    timeouts(idle=0.5)
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+
+
+async def test_idle_shell_is_told_and_disconnected(start_server, timeouts):
+    timeouts(idle=0.5)
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process()
+        assert "Session timed out" in await read_until_closed(process)
+
+
+async def test_activity_does_not_extend_the_maximum_duration(start_server, timeouts):
+    timeouts(idle=0.6, duration=1.5)
+    port = await start_server()
+    clock = asyncio.get_running_loop().time
+
+    async with connect_ssh(port) as conn:
+        started = clock()
+        process = await conn.create_process()
+        while not conn.is_closed() and clock() - started < TIMEOUT:
+            process.stdin.write("\n")
+            await asyncio.sleep(0.2)
+
+        assert conn.is_closed()
+        # Longer than the idle timeout: the input did count as activity.
+        assert clock() - started > 1.0
+
+
+async def test_only_four_channels_are_open_at_once(start_server):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        processes = [await conn.create_process() for _ in range(4)]
+        with pytest.raises(asyncssh.ChannelOpenError):
+            await conn.create_process()
+
+        processes[0].close()
+        await asyncio.wait_for(processes[0].wait_closed(), TIMEOUT)
+        await conn.create_process()
+
+
+async def test_input_that_never_ends_a_line_is_logged_and_dropped(start_server, database):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process()
+        process.stdin.write("A" * 70_000)
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+
+    assert await logged_commands(database) == ["A" * 256]
+
+
+async def test_client_that_leaves_its_channel_unread_is_disconnected(start_server, monkeypatch):
+    monkeypatch.setattr(ssh_server, "MAX_UNSENT_OUTPUT", 10_000)
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process(window=1024)
+        process.stdin.write("\n" * 5000)
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+
+
+async def test_client_that_stops_reading_the_socket_is_disconnected(start_server, monkeypatch):
+    monkeypatch.setattr(ssh_server, "MAX_UNSENT_OUTPUT", 10_000)
+    limiter = limiter_with()
+    port = await start_server(limiter)
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process()
+        await asyncio.wait_for(process.stdout.readuntil("$ "), TIMEOUT)
+        conn._transport.pause_reading()
+        process.stdin.write("\n" * 60_000)
+        await wait_until(lambda: limiter.open_connections == 0)
+        conn.abort()

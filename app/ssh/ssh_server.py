@@ -4,12 +4,17 @@ import time
 import asyncssh
 
 from app.auth_manager import AuthManager
+from app.config import MAX_SESSION_DURATION, SESSION_IDLE_TIMEOUT
 from app.db import log_event
-from app.limits import ConnectionLimiter
+from app.limits import ConnectionDeadline, ConnectionLimiter
 from app.ssh.ssh_session import HoneySSHSession
 from app.utils import now_iso, log, EventType, SupportedProtocols, Classification, UNKNOWN, normalize_str, \
     classify_attempt
 from app.utils import sanitize_identity, to_json, hash_secret
+
+MAX_CHANNELS = 4
+# Output waiting for a client that is not taking it, above which the connection is dropped.
+MAX_UNSENT_OUTPUT = 1024 * 1024
 
 class HoneySSHServer(asyncssh.SSHServer):
     _all_connections = set()
@@ -23,15 +28,40 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.auth_manager = auth_manager
         self.auth_activity_detected = False
         self.start_time = time.time()
-        self.peer_info = None
+        self.peer_info: dict = {}
         # Counted for the whole connection, so that a new channel does not start over.
         self.command_count = 0
         self.closing = False
+        self.sessions = set()
+        self._deadline = None
 
     def disconnect(self):
         """Close the connection and accept no more commands from it."""
         self.closing = True
         self.conn.close()
+
+    def touch(self):
+        """Record activity from the client."""
+        if self._deadline:
+            self._deadline.touch()
+
+    def _expire(self, reason: str):
+        log.info("[SSH] Closing connection from %s: %s", self.peer_info["ip"], reason)
+        for session in self.sessions:
+            session.notify_timeout()
+        self.disconnect()
+
+    def check_unsent_output(self):
+        """Drop the connection if the client leaves too much output waiting."""
+        # asyncssh ignores pause_writing() from the transport and has no public way to ask its size.
+        transport = getattr(self.conn, "_transport", None)
+        unsent = sum(session.unsent_output() for session in self.sessions)
+        if transport:
+            unsent += transport.get_write_buffer_size()
+        if unsent > MAX_UNSENT_OUTPUT:
+            log.warning("[SSH] %s is not reading its output, dropping the connection", self.peer_info["ip"])
+            self.closing = True
+            self.conn.abort()
 
     def connection_made(self, conn):
         log.debug("[SSH] connection_made() called")
@@ -45,6 +75,7 @@ class HoneySSHServer(asyncssh.SSHServer):
             conn.abort()
             return
         self._slot_held = True
+        self._deadline = ConnectionDeadline(SESSION_IDLE_TIMEOUT, MAX_SESSION_DURATION, self._expire)
         HoneySSHServer._all_connections.add(conn)
 
     def begin_auth(self, username):
@@ -61,6 +92,7 @@ class HoneySSHServer(asyncssh.SSHServer):
         return True
 
     async def validate_password(self, username, password):
+        self.touch()
         self.auth_activity_detected = True
         peer = self._get_peer_info()
 
@@ -93,6 +125,7 @@ class HoneySSHServer(asyncssh.SSHServer):
         )
 
     async def validate_public_key(self, username, key):
+        self.touch()
         self.auth_activity_detected = True
         peer = self._get_peer_info()
 
@@ -181,8 +214,12 @@ class HoneySSHServer(asyncssh.SSHServer):
         }
 
     def session_requested(self):
+        if len(self.sessions) >= MAX_CHANNELS:
+            return False
         log.info("[SSH] Shell session requested")
-        return HoneySSHSession(self.conn, auth_manager=self.auth_manager, server=self)
+        session = HoneySSHSession(self.conn, auth_manager=self.auth_manager, server=self)
+        self.sessions.add(session)
+        return session
 
     def connection_lost(self, exc):
         # A refused connection leaves no trace beyond the limiter's warning.
@@ -190,6 +227,8 @@ class HoneySSHServer(asyncssh.SSHServer):
             return
         log.info(f"[SSH] connection_lost() called with exc={exc}")
         HoneySSHServer._all_connections.discard(self.conn)
+        if self._deadline:
+            self._deadline.cancel()
         log.debug(f"[SSH] Connection lost. auth_activity_detected={self.auth_activity_detected}")
         if not self.auth_activity_detected:
             if self.peer_info:

@@ -66,3 +66,10 @@ def test_per_ip_limits_can_be_turned_off(load_config):
 def test_impossible_connection_limits_are_rejected(load_config, name, value):
     with pytest.raises(ValueError, match=name):
         load_config(**{name: value})
+
+
+def test_maximum_session_duration_has_a_default_and_must_be_positive(load_config):
+    assert load_config()["MAX_SESSION_DURATION"] == 600
+
+    with pytest.raises(ValueError, match="HP_MAX_SESSION_DURATION"):
+        load_config(HP_MAX_SESSION_DURATION="0")

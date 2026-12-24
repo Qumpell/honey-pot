@@ -1,11 +1,40 @@
+import asyncio
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable
 
 from app import config
 from app.utils import log
 
 # Seconds between warnings about refused connections from one IP.
 WARNING_INTERVAL = 60
+
+
+class ConnectionDeadline:
+    """Calls expire once: after idle_timeout seconds without touch(), or max_duration after creation."""
+
+    def __init__(self, idle_timeout: float, max_duration: float, expire: Callable[[str], None]):
+        self._loop = asyncio.get_running_loop()
+        self._expire = expire
+        self._idle_timeout = idle_timeout
+        self._done = False
+        self._idle = self._loop.call_later(idle_timeout, self._fire, "idle timeout")
+        self._total = self._loop.call_later(max_duration, self._fire, "maximum session duration")
+
+    def touch(self):
+        """Record activity, which restarts the idle timeout only."""
+        if not self._done:
+            self._idle.cancel()
+            self._idle = self._loop.call_later(self._idle_timeout, self._fire, "idle timeout")
+
+    def cancel(self):
+        self._done = True
+        self._idle.cancel()
+        self._total.cancel()
+
+    def _fire(self, reason: str):
+        self.cancel()
+        self._expire(reason)
 
 
 class ConnectionLimiter:

@@ -45,3 +45,19 @@ async def auth_manager():
 def grant_on_second_attempt(monkeypatch):
     monkeypatch.setattr(auth_manager_module, "BRUTE_MIN", 2)
     monkeypatch.setattr(auth_manager_module, "BRUTE_MAX", 2)
+
+
+@pytest.fixture
+async def open_client():
+    """helpers.open_client, with the clients closed after the test."""
+    from tests import helpers
+
+    clients = []
+
+    async def connect(port):
+        clients.append(await helpers.open_client(port))
+        return clients[-1]
+
+    yield connect
+    for client in clients:
+        client.writer.close()
