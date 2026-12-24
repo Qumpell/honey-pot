@@ -184,10 +184,14 @@ async def test_activity_does_not_extend_the_maximum_duration(start_server, timeo
         started = clock()
         process = await conn.create_process()
         while not conn.is_closed() and clock() - started < TIMEOUT:
-            process.stdin.write("\n")
+            try:
+                process.stdin.write("\n")
+            except BrokenPipeError:
+                # The server closed the channel before the client noticed the whole connection was gone.
+                break
             await asyncio.sleep(0.2)
 
-        assert conn.is_closed()
+        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
         # Longer than the idle timeout: the input did count as activity.
         assert clock() - started > 1.0
 
