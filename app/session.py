@@ -15,14 +15,12 @@ from app.auth_manager import AuthManager, ScanWindow
 from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
 from app.fake_shell import FakeShell
-from app.utils import Classification, EventType, SupportedProtocols, classify_attempt, classify_pubkey_attempt, \
+from app.utils import Classification, Event, EventType, SupportedProtocols, classify_attempt, classify_pubkey_attempt, \
     UNKNOWN, hash_secret, log, now_iso, sanitize_identity, sanitize_input, to_json
 
 
 class EventStore(Protocol):
-    async def log_event(self, *, timestamp: str, src_ip: str, src_port: int, dst_port: int,
-                        protocol: SupportedProtocols, event_type: EventType, raw: str, parsed: str,
-                        classification: Classification, confidence: float, details: str, headers: str) -> int: ...
+    async def log_event(self, event: Event) -> int: ...
 
     async def update_details(self, row_id: int, details: str) -> None: ...
 
@@ -244,7 +242,7 @@ class ClientSession:
     async def _record(self, event_type: EventType, raw: str, parsed: dict, classification: Classification,
                       details: dict | None = None) -> int:
         """Store one event and return its row. Every row that the service writes goes through here."""
-        return await self.service.store.log_event(
+        return await self.service.store.log_event(Event(
             timestamp=now_iso(),
             src_ip=self.peer.ip,
             src_port=self.peer.src_port,
@@ -257,4 +255,4 @@ class ClientSession:
             confidence=1.0,
             details=to_json(details or {}),
             headers="{}",
-        )
+        ))

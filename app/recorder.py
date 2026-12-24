@@ -5,7 +5,7 @@ from prometheus_client import Counter
 
 from app.db import Database
 from app.stats import StatsManager
-from app.utils import Classification, EventType, SupportedProtocols
+from app.utils import Event
 
 PROM_EVENTS = Counter('honeypot_events_total', 'Events by classification', ['protocol', 'classification'])
 
@@ -15,19 +15,13 @@ class EventRecorder:
         self.database = database
         self.stats = stats
 
-    async def log_event(self, *, timestamp: str, src_ip: str, src_port: int, dst_port: int,
-                        protocol: SupportedProtocols, event_type: EventType, raw: str, parsed: str = "",
-                        classification: Classification = Classification.UNKNOWN, confidence: float = 0.0,
-                        details: str = "{}", headers: str = "{}") -> int:
-        row_id = await self.database.log_event(
-            timestamp=timestamp, src_ip=src_ip, src_port=src_port, dst_port=dst_port, protocol=protocol,
-            event_type=event_type, raw=raw, parsed=parsed, classification=classification,
-            confidence=confidence, details=details, headers=headers)
+    async def log_event(self, event: Event) -> int:
+        row_id = await self.database.log_event(event)
 
-        PROM_EVENTS.labels(protocol=protocol.value, classification=classification.value).inc()
+        PROM_EVENTS.labels(protocol=event.protocol.value, classification=event.classification.value).inc()
 
         if self.stats:
-            asyncio.create_task(self.stats.register_event(classification.value))
+            asyncio.create_task(self.stats.register_event(event.classification.value))
 
         return row_id
 

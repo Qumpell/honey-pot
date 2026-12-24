@@ -6,7 +6,7 @@ from prometheus_client import Gauge
 import aiosqlite
 
 from app.config import SCHEMA_FILE, DB_PATH
-from app.utils import Classification, EventType, SupportedProtocols
+from app.utils import Event
 
 PROM_SESSION_GAUGE = Gauge('honeypot_active_sessions', 'Current active sessions', ['protocol'])
 
@@ -83,25 +83,11 @@ class Database:
                 pass
             self._conn = None
 
-    async def log_event(self, timestamp: str,
-                              src_ip: str,
-                              src_port: int,
-                              dst_port: int,
-                              protocol: SupportedProtocols,
-                              event_type: EventType,
-                              raw: str,
-                              parsed: str = "",
-                              classification: Classification = Classification.UNKNOWN,
-                              confidence: float = 0.0,
-                              details: str = "{}",
-                              headers: str = "{}") -> int:
-
-        classification_str = classification.value
-        protocol_str = protocol.value
-        event_type_str = event_type.value
+    async def log_event(self, event: Event) -> int:
         if self._conn is None:
             await self.open()
 
+        timestamp = event.timestamp
         day = timestamp.split("T")[0] if "T" in timestamp else timestamp[:10]
         async with self._lock:
             cursor = await self._conn.execute("""
@@ -110,8 +96,9 @@ class Database:
                  raw, parsed, classification, confidence, details, headers)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
-                timestamp, day, src_ip, src_port, dst_port, protocol_str, event_type_str,
-                raw, parsed, classification_str, confidence, details, headers
+                timestamp, day, event.src_ip, event.src_port, event.dst_port, event.protocol.value,
+                event.event_type.value, event.raw, event.parsed, event.classification.value, event.confidence,
+                event.details, event.headers
             ))
             await self._conn.commit()
             assert cursor.lastrowid is not None  # an INSERT always sets it

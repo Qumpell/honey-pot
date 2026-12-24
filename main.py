@@ -6,7 +6,7 @@ from app.recorder import EventRecorder
 from app.session import SSH_PROFILE, TELNET_PROFILE, SessionService
 from app.ssh.ssh_server import HoneySSHServer
 from app.stats import StatsManager
-from app.utils import now_iso, log, SupportedProtocols, EventType, Classification
+from app.utils import now_iso, log, SupportedProtocols, Event, EventType, Classification
 import asyncio
 from app.startup import start_ssh_honeypot, start_telnet_honeypot
 import signal
@@ -21,12 +21,12 @@ async def test_db():
         print("Initializing database and logging a test event...")
         await database.open()
         ts = now_iso()
-        await EventRecorder(database).log_event(
+        await EventRecorder(database).log_event(Event(
             timestamp=ts, src_ip="127.0.0.1", src_port=55555, dst_port=2222,
             protocol=SupportedProtocols.SSH, event_type=EventType.AUTH_ATTEMPT,
             raw="root:password123", parsed='{"user":"root"}',
             classification=Classification.PASSWORD_GUESS, confidence=0.9,
-            details='{"failed_attempts": 12}', headers="{}")
+            details='{"failed_attempts": 12}', headers="{}"))
 
         rows = await database.query_recent_logs(20)
         print("\nRecent logs:")

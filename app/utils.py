@@ -3,6 +3,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
@@ -34,6 +35,24 @@ class SupportedProtocols(Enum):
     TELNET = "telnet"
 
 UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Event:
+    """One row of the logs table, as it is handed down to the database."""
+    timestamp: str
+    src_ip: str
+    src_port: int
+    dst_port: int
+    protocol: SupportedProtocols
+    event_type: EventType
+    raw: str
+    parsed: str = ""
+    classification: Classification = Classification.UNKNOWN
+    confidence: float = 0.0
+    details: str = "{}"
+    headers: str = "{}"
+
 
 _ANSI_ESCAPE_RE = re.compile(
     r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])'
