@@ -26,7 +26,8 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self._prompt = ""
         # Set on a channel that was opened to run one command instead of a shell.
         self._exec_command = None
-        self._exec_exited = False
+        # Set by exit: this channel runs nothing more.
+        self._exited = False
         self.auth_manager = auth_manager
         self._process_lock = asyncio.Lock()
 
@@ -44,8 +45,8 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         if self.server.closing:
             return
         self.server.touch()
-        # Input to a single command is not more commands.
-        if self._exec_command is not None:
+        # Input to a single command is not more commands, and after exit there is no shell to take any.
+        if self._exec_command is not None or self._exited:
             return
         if isinstance(data, bytes):
             if data == b'\x03':
@@ -79,10 +80,13 @@ class HoneySSHSession(asyncssh.SSHServerSession):
     async def _run_exec(self, command: str):
         # Each line is a command, with the same limits as a typed one.
         for raw_line in command.split("\n"):
-            if self.server.finished or self._exec_exited:
+            if self.server.finished or self._exited:
                 break
             await self._handle_line(raw_line)
-        # Ends this channel only: a client may run more commands on the same connection.
+        self._exit_channel()
+
+    def _exit_channel(self):
+        """Send the shell's exit status and close this channel. The connection stays open."""
         if self._chan and not self._chan.is_closing() and not self.server.closing:
             self._chan.exit(self.shell.status)
 
@@ -92,7 +96,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
                 lines = self._buffer.split("\n")
                 self._buffer = lines.pop()
                 for raw_line in lines:
-                    if self.server.finished:
+                    if self.server.finished or self._exited:
                         break
                     await self._handle_line(raw_line)
 
@@ -144,12 +148,11 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         # On a dropped connection the shell is only consulted to notice exit.
 
         if res == "__EXIT__":
-            if self._exec_command is not None:
-                self._exec_exited = True
-                return
-            self._write("\r\nlogout\r\n")
-            self.server.finish()
-            self._chan = None
+            self._exited = True
+            # A single command ends without a word, and _run_exec closes its channel.
+            if self._exec_command is None:
+                self._write("\r\nlogout\r\n")
+                self._exit_channel()
             return
 
         if res:

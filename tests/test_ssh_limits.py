@@ -34,7 +34,7 @@ async def test_nothing_after_exit_is_run(start_server, database):
     async with connect_ssh(port) as conn:
         process = await conn.create_process()
         process.stdin.write("exit\nwhoami\n")
-        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+        await asyncio.wait_for(process.wait_closed(), TIMEOUT)
 
     assert await logged_commands(database) == ["exit"]
 

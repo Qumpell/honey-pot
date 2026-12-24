@@ -14,7 +14,7 @@ async def test_bytes_that_are_not_utf8_do_not_drop_the_connection(start_server, 
     async with connect_ssh(port) as conn:
         process = await conn.create_process(term_type=term_type, encoding=None)
         process.stdin.write(b"echo \xff\xfe hi\nwhoami\nexit\n")
-        await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
+        await asyncio.wait_for(process.wait_closed(), TIMEOUT)
 
     assert await logged_commands(database) == ["echo \\xff\\xfe hi", "whoami", "exit"]
 
@@ -42,3 +42,19 @@ async def test_shell_line_endings(start_server, options, line_end):
 
     assert "Welcome to Ubuntu" in output and "logout" in output
     assert set(re.findall(r"\r*\n", output)) == {line_end}
+
+
+@pytest.mark.parametrize("command, status", [("exit", 0), ("logout", 0), ("exit 3", 3)])
+async def test_exit_ends_the_shell_and_not_the_connection(start_server, database, command, status):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process(term_type="xterm")
+        process.stdin.write(f"{command}\n")
+        result = await asyncio.wait_for(process.wait(), TIMEOUT)
+        again = await asyncio.wait_for(conn.run("whoami"), TIMEOUT)
+
+    assert "logout" in result.stdout
+    assert result.exit_status == status
+    assert again.stdout == "admin\n"
+    assert await logged_commands(database) == [command, "whoami"]
