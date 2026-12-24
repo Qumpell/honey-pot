@@ -4,11 +4,10 @@ import random
 from contextlib import suppress
 
 from app.config import MAX_COMMAND_LENGTH, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, MAX_SESSION_DURATION
-from app.db import log_event, PROM_SESSION_GAUGE
+from app.db import PROM_SESSION_GAUGE
 from app.limits import ConnectionDeadline
-from app.session import ClientSession, Outcome
-from app.utils import now_iso, log, sanitize_input, EventType, SupportedProtocols, to_json, Classification, \
-    UNKNOWN
+from app.session import ClientSession, Outcome, WELCOME_BANNER
+from app.utils import log, sanitize_input, SupportedProtocols
 
 
 # Seconds a closing connection gets to take the remaining output before it is aborted.
@@ -130,11 +129,8 @@ class HoneyTelnetSession:
             self.shell = self.client.open_shell(username)
             if self.shell:
                 self._prompt = self.shell.get_prompt()
-                self._write("\n")
-                self._write("Welcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-89-generic x86_64)\n\n")
-                self._write(" * Documentation:  https://help.ubuntu.com\n")
-                self._write(" * Management:     https://landscape.canonical.com\n")
-                self._write(" * Support:        https://ubuntu.com/advantage\n\n")
+                # Telnet leaves a blank line before the prompt.
+                self._write(WELCOME_BANNER + "\n")
                 self._write(self._prompt)
                 return True
 
@@ -190,7 +186,7 @@ class HoneyTelnetSession:
             log.error(f"[TELNET] Session error: {e}")
         finally:
             if not self.auth_activity_detected:
-                await self._log_scan_event()
+                await self.client.record_scan()
             PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
             self._deadline.cancel()
             await self._close()
@@ -290,29 +286,3 @@ class HoneyTelnetSession:
         except UnicodeDecodeError:
             pass
         return line_buffer
-
-    async def _log_scan_event(self):
-        if self.client.peer.ip == UNKNOWN:
-            return
-
-        is_aggressive = await self.client.service.auth_manager.check_aggressive_scan(self.client.peer.ip)
-        if await self.client.service.auth_manager.should_log_scan(self.client.peer.ip):
-            detail_msg = "aggressive_nmap_style" if is_aggressive else "single_connection_probe"
-            log.info(f"[SCAN] Detected {detail_msg} from {self.client.peer.ip}")
-
-            await log_event(
-                timestamp=now_iso(),
-                src_ip=self.client.peer.ip,
-                src_port=self.client.peer.src_port,
-                dst_port=self.client.peer.dst_port,
-                protocol=SupportedProtocols.TELNET,
-                event_type=EventType.CONNECTION_CLOSED,
-                raw="Connection closed without auth",
-                parsed=to_json({"reason": "scan_detected"}),
-                classification=Classification.SCANNING,
-                confidence=1.0,
-                details=to_json({"conn_frequency": "high" if is_aggressive else "low"}),
-                headers="{}"
-            )
-        else:
-            log.info(f"[TELNET] Scan event filtered by rate limit for {self.client.peer.ip}")

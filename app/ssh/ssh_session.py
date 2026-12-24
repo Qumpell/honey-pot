@@ -4,7 +4,7 @@ import codecs
 import asyncssh
 
 from app.db import PROM_SESSION_GAUGE
-from app.session import Outcome
+from app.session import Outcome, WELCOME_BANNER
 from app.utils import log, UNKNOWN, SupportedProtocols
 
 
@@ -170,13 +170,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
             return
 
         self._prompt = self.shell.get_prompt()
-        banner = (
-            "\r\nWelcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-89-generic x86_64)\r\n\r\n"
-            " * Documentation:  https://help.ubuntu.com\r\n"
-            " * Management:     https://landscape.canonical.com\r\n"
-            " * Support:        https://ubuntu.com/advantage\r\n"
-        )
-        self._write(banner)
+        self._write(WELCOME_BANNER)
         self._write(self._prompt)
 
     def eof_received(self):

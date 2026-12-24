@@ -3,12 +3,10 @@ import asyncio
 import asyncssh
 
 from app.config import MAX_SESSION_DURATION, SESSION_IDLE_TIMEOUT
-from app.db import log_event
 from app.limits import ConnectionDeadline, ConnectionLimiter
 from app.session import ClientSession, Peer, SessionService
 from app.ssh.ssh_session import HoneySSHSession
-from app.utils import now_iso, log, EventType, SupportedProtocols, Classification, UNKNOWN, normalize_str
-from app.utils import sanitize_identity, to_json
+from app.utils import log, UNKNOWN, normalize_str, sanitize_identity
 
 MAX_CHANNELS = 4
 # Output waiting for a client that is not taking it, above which the connection is dropped.
@@ -133,7 +131,7 @@ class HoneySSHServer(asyncssh.SSHServer):
         log.debug(f"[SSH] Connection lost. auth_activity_detected={self.auth_activity_detected}")
         if not self.auth_activity_detected:
             log.info(f"[SSH] Creating scan event task for {self.client.peer.ip}")
-            task = asyncio.create_task(self._log_scan_event(self.client.peer))
+            task = asyncio.create_task(self._log_scan_event())
             task.add_done_callback(self._log_scan_error_handler)
         else:
             log.info(f"[SSH] NOT logging scan event because auth_activity_detected=True")
@@ -157,39 +155,9 @@ class HoneySSHServer(asyncssh.SSHServer):
             conn.close()
         await asyncio.gather(*[c.wait_closed() for c in cls._all_connections], return_exceptions=True)
 
-    async def _log_scan_event(self, peer):
+    async def _log_scan_event(self):
         try:
-            if peer.ip == UNKNOWN:
-                log.info("[SSH] Scan event skipped: peer IP is UNKNOWN")
-                return
-
-            log.info(f"[SSH] Checking should_log_scan for {peer.ip}")
-            should_log = await self.auth_manager.should_log_scan(peer.ip)
-            log.info(f"[SSH] should_log_scan returned: {should_log}")
-
-            if not should_log:
-                log.info(
-                    f"[SSH] Scan event filtered by rate limit for {peer.ip}")
-                return
-
-            log.info(
-                f"[SSH] Detected SCAN/PROBE from {peer.ip} (Disconnect without auth)")
-
-            await log_event(
-                timestamp=now_iso(),
-                src_ip=peer.ip,
-                src_port=peer.src_port,
-                dst_port=peer.dst_port,
-                protocol=SupportedProtocols.SSH,
-                event_type=EventType.CONNECTION_CLOSED,
-                raw="Connection closed without auth",
-                parsed=to_json({"reason": "scan_detected"}),
-                classification=Classification.SCANNING,
-                confidence=1.0,
-                details='{"tool": "nmap_likely"}',
-                headers="{}"
-            )
-            log.info(f"[SSH] Scan event logged successfully for {peer.ip}")
+            await self.client.record_scan()
         except Exception as e:
             log.error(
                 f"[SSH] Exception in _log_scan_event: {e}", exc_info=True)

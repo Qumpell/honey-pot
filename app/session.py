@@ -1,9 +1,10 @@
-"""What SSH and Telnet do the same way: decide on logins, run commands and store what clients do.
+"""What SSH and Telnet do the same way: decide on logins and scans, run commands and store what clients do.
 
 The protocols own their connections. Nothing here writes to a client or closes anything, and a failed
 write raises, as each protocol reacts to that in its own way.
 """
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Protocol
@@ -13,13 +14,22 @@ from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
 from app.fake_shell import FakeShell
 from app.utils import Classification, EventType, SupportedProtocols, classify_attempt, classify_pubkey_attempt, \
-    hash_secret, log, now_iso, sanitize_identity, sanitize_input, to_json
+    UNKNOWN, hash_secret, log, now_iso, sanitize_identity, sanitize_input, to_json
 
 
 class EventStore(Protocol):
     async def log_event(self, *, timestamp: str, src_ip: str, src_port: int, dst_port: int,
                         protocol: SupportedProtocols, event_type: EventType, raw: str, parsed: str,
                         classification: Classification, confidence: float, details: str, headers: str) -> None: ...
+
+
+# Sent after a login, with "\n" for every line end.
+WELCOME_BANNER = (
+    "\nWelcome to Ubuntu 22.04.3 LTS (GNU/Linux 5.15.0-89-generic x86_64)\n\n"
+    " * Documentation:  https://help.ubuntu.com\n"
+    " * Management:     https://landscape.canonical.com\n"
+    " * Support:        https://ubuntu.com/advantage\n"
+)
 
 
 @dataclass(frozen=True)
@@ -35,10 +45,24 @@ class ProtocolProfile:
     protocol: SupportedProtocols
     # Whether auth_granted rows store the number of attempts and the threshold.
     grant_details: bool
+    # Whether a scan counts its connection once more before the row is written.
+    scan_counted_again: bool
+    # The details of a scan row, given whether that extra count found the address aggressive.
+    scan_details: Callable[[bool], dict]
 
 
-SSH_PROFILE = ProtocolProfile(SupportedProtocols.SSH, grant_details=True)
-TELNET_PROFILE = ProtocolProfile(SupportedProtocols.TELNET, grant_details=False)
+SSH_PROFILE = ProtocolProfile(
+    SupportedProtocols.SSH,
+    grant_details=True,
+    scan_counted_again=False,
+    scan_details=lambda aggressive: {"tool": "nmap_likely"},
+)
+TELNET_PROFILE = ProtocolProfile(
+    SupportedProtocols.TELNET,
+    grant_details=False,
+    scan_counted_again=True,
+    scan_details=lambda aggressive: {"conn_frequency": "high" if aggressive else "low"},
+)
 
 
 class Outcome(Enum):
@@ -135,6 +159,25 @@ class ClientSession:
         if output == "__EXIT__":
             return CommandResult(Outcome.EXIT)
         return CommandResult(Outcome.OUTPUT, output)
+
+    async def record_scan(self):
+        """Store a connection that ended without a login, unless one from its address was stored lately."""
+        ip = self.peer.ip
+        if ip == UNKNOWN:
+            log.info("[%s] Scan event skipped: peer IP is UNKNOWN", self._tag)
+            return
+
+        auth, profile = self.service.auth_manager, self.service.profile
+        aggressive = profile.scan_counted_again and await auth.check_aggressive_scan(ip)
+        if not await auth.should_log_scan(ip):
+            log.info("[%s] Scan event filtered by rate limit for %s", self._tag, ip)
+            return
+
+        log.info("[%s] Detected SCAN/PROBE from %s (Disconnect without auth)", self._tag, ip)
+        await self._record(EventType.CONNECTION_CLOSED, "Connection closed without auth",
+                           {"reason": "scan_detected"}, Classification.SCANNING,
+                           profile.scan_details(aggressive))
+        log.info("[%s] Scan event logged successfully for %s", self._tag, ip)
 
     async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
                             classification: Classification, granted: bool, attempts: int, threshold: int):
