@@ -4,10 +4,11 @@ import asyncssh
 import pytest
 
 from app.config import HOST_KEY_PATH
+from app.limits import ConnectionLimiter
 from app.ssh import ssh_session
 from app.ssh.ssh_server import HoneySSHServer
 from app.startup import ensure_host_key
-from tests.helpers import LOOPBACK, TIMEOUT, connect_ssh, finish_tasks
+from tests.helpers import LOOPBACK, TIMEOUT, connect_ssh, finish_tasks, open_client, wait_until
 
 
 @pytest.fixture
@@ -18,11 +19,12 @@ async def start_server(database, auth_manager, monkeypatch):
     await ensure_host_key()
     servers = []
 
-    async def start():
+    async def start(limiter=None):
+        limiter = limiter or ConnectionLimiter.from_config("SSH")
         server = await asyncssh.listen(
             host=LOOPBACK,
             port=0,
-            server_factory=lambda: HoneySSHServer(auth_manager=auth_manager),
+            server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
             server_host_keys=[HOST_KEY_PATH],
             encoding="utf-8",
         )
@@ -85,3 +87,51 @@ async def test_new_channels_do_not_reset_the_command_limit(start_server, databas
             await asyncio.wait_for(process.wait_closed(), TIMEOUT)
 
     assert await logged_commands(database) == ["whoami"] * 3
+
+
+def limiter_with(**limit_settings):
+    limiter = ConnectionLimiter.from_config("SSH")
+    for name, value in limit_settings.items():
+        setattr(limiter, name, value)
+    return limiter
+
+
+async def test_connections_over_the_per_ip_limit_are_dropped(start_server, database, auth_manager):
+    limiter = limiter_with(max_per_ip=2)
+    port = await start_server(limiter)
+
+    clients = [await open_client(port) for _ in range(5)]
+    await finish_tasks("AuthManager.check_aggressive_scan")
+
+    assert [client.served for client in clients] == [True, True, False, False, False]
+    assert await database.query_recent_logs() == []
+    # Refused connections still count toward scan detection.
+    assert len(auth_manager._conn_history[LOOPBACK]) == 5
+
+    clients[0].writer.close()
+    await wait_until(lambda: limiter.open_connections == 1)
+    assert (await open_client(port)).served
+
+
+async def test_a_burst_cannot_exceed_the_total_limit(start_server):
+    limiter = limiter_with(max_total=3, max_per_ip=0)
+    port = await start_server(limiter)
+
+    clients = await asyncio.gather(*[open_client(port) for _ in range(12)])
+
+    assert sum(client.served for client in clients) == 3
+    assert limiter.open_connections == 3
+
+
+async def test_connections_over_the_rate_limit_are_dropped(start_server):
+    limiter = limiter_with(rate_max=3)
+    port = await start_server(limiter)
+    served = []
+
+    for _ in range(5):
+        client = await open_client(port)
+        served.append(client.served)
+        client.writer.close()
+        await wait_until(lambda: limiter.open_connections == 0)
+
+    assert served == [True, True, True, False, False]

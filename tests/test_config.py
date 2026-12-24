@@ -44,3 +44,25 @@ def test_brute_force_minimum_above_the_maximum_is_rejected(load_config):
 def test_tracked_ip_limit_must_be_positive(load_config):
     with pytest.raises(ValueError, match="HP_MAX_TRACKED_IPS"):
         load_config(HP_MAX_TRACKED_IPS="0")
+
+
+def test_connection_limit_defaults(load_config):
+    settings = load_config()
+
+    assert (settings["MAX_CONNS_PER_IP"], settings["CONN_RATE_MAX"], settings["CONN_RATE_WINDOW"]) == (10, 30, 60)
+
+
+def test_per_ip_limits_can_be_turned_off(load_config):
+    settings = load_config(HP_MAX_CONNS_PER_IP="0", HP_CONN_RATE_MAX="0")
+
+    assert (settings["MAX_CONNS_PER_IP"], settings["CONN_RATE_MAX"]) == (0, 0)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("HP_MAX_CONNS_PER_IP", "-1"),
+    ("HP_CONN_RATE_MAX", "-1"),
+    ("HP_CONN_RATE_WINDOW", "0"),
+])
+def test_impossible_connection_limits_are_rejected(load_config, name, value):
+    with pytest.raises(ValueError, match=name):
+        load_config(**{name: value})

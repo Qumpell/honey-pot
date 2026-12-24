@@ -1,6 +1,7 @@
 """Values and checks shared by the SSH and Telnet end-to-end tests."""
 import asyncio
 import json
+from types import SimpleNamespace
 
 import asyncssh
 
@@ -48,3 +49,19 @@ async def finish_tasks(qualname):
         while running := [task for task in asyncio.all_tasks()
                           if getattr(task.get_coro(), "__qualname__", "") == qualname]:
             await asyncio.wait(running)
+
+
+async def open_client(port):
+    """Open a TCP connection; served says whether the server sent anything before closing it."""
+    reader, writer = await asyncio.open_connection(LOOPBACK, port)
+    try:
+        served = bool(await asyncio.wait_for(reader.read(100), TIMEOUT))
+    except ConnectionError:
+        served = False
+    return SimpleNamespace(served=served, reader=reader, writer=writer)
+
+
+async def wait_until(condition):
+    async with asyncio.timeout(TIMEOUT):
+        while not condition():
+            await asyncio.sleep(0.01)

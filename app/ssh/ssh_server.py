@@ -4,22 +4,22 @@ import time
 import asyncssh
 
 from app.auth_manager import AuthManager
-from app.config import MAX_CONCURRENT_SESSIONS
 from app.db import log_event
+from app.limits import ConnectionLimiter
 from app.ssh.ssh_session import HoneySSHSession
 from app.utils import now_iso, log, EventType, SupportedProtocols, Classification, UNKNOWN, normalize_str, \
     classify_attempt
 from app.utils import sanitize_identity, to_json, hash_secret
 
-_CONN_SEMAPHORE = asyncio.BoundedSemaphore(MAX_CONCURRENT_SESSIONS)
-
 class HoneySSHServer(asyncssh.SSHServer):
     _all_connections = set()
 
-    def __init__(self, auth_manager: AuthManager):
+    def __init__(self, auth_manager: AuthManager, limiter: ConnectionLimiter):
         super().__init__()
         self.conn = None
-        self._acquired_semaphore = False
+        self.limiter = limiter
+        self._slot_held = False
+        self._refused = False
         self.auth_manager = auth_manager
         self.auth_activity_detected = False
         self.start_time = time.time()
@@ -39,26 +39,13 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.peer_info = self._get_peer_info()
         asyncio.create_task(
             self.auth_manager.check_aggressive_scan(self.peer_info["ip"]))
-        HoneySSHServer._all_connections.add(conn)
-        if _CONN_SEMAPHORE.locked():
-            log.warning("[SSH] Connection limit reached")
-            conn.close()
+        if not self.limiter.acquire(self.peer_info["ip"]):
+            self._refused = True
+            # abort() sends nothing; close() would send an SSH message ahead of the version banner.
+            conn.abort()
             return
-        asyncio.create_task(self._acquire_semaphore())
-
-    async def _acquire_semaphore(self):
-        try:
-            await _CONN_SEMAPHORE.acquire()
-            if self.conn.is_closed():
-                log.debug("[SSH] Connection closed while waiting for semaphore - Released")
-                _CONN_SEMAPHORE.release()
-                return
-
-            self._acquired_semaphore = True
-        except Exception as e:
-            log.error(f"[SSH] Error in semaphore acquisition: {e}")
-            if not self.conn.is_closed():
-                self.conn.close()
+        self._slot_held = True
+        HoneySSHServer._all_connections.add(conn)
 
     def begin_auth(self, username):
         log.info(
@@ -198,6 +185,9 @@ class HoneySSHServer(asyncssh.SSHServer):
         return HoneySSHSession(self.conn, auth_manager=self.auth_manager, server=self)
 
     def connection_lost(self, exc):
+        # A refused connection leaves no trace beyond the limiter's warning.
+        if self._refused:
+            return
         log.info(f"[SSH] connection_lost() called with exc={exc}")
         HoneySSHServer._all_connections.discard(self.conn)
         log.debug(f"[SSH] Connection lost. auth_activity_detected={self.auth_activity_detected}")
@@ -210,9 +200,9 @@ class HoneySSHServer(asyncssh.SSHServer):
                 log.warning("[SSH] peer_info is None, cannot log scan event")
         else:
             log.info(f"[SSH] NOT logging scan event because auth_activity_detected=True")
-        if self._acquired_semaphore:
-            _CONN_SEMAPHORE.release()
-            self._acquired_semaphore = False
+        if self._slot_held:
+            self.limiter.release(self.peer_info["ip"])
+            self._slot_held = False
 
     @staticmethod
     def _log_scan_error_handler(task):

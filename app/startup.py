@@ -5,6 +5,7 @@ import asyncssh
 
 from app.auth_manager import AuthManager
 from app.config import HOST_KEY_PATH
+from app.limits import ConnectionLimiter
 from app.ssh.ssh_server import HoneySSHServer
 from app.telnet.telnet_server import HoneyTelnetServer
 from app.utils import log
@@ -28,10 +29,12 @@ async def ensure_host_key():
 async def start_ssh_honeypot(auth_manager: AuthManager, port=2222):
     await ensure_host_key()
     log.info(f"[SSH] Starting fake SSH server on port {port}...")
+    # One limiter for all connections: asyncssh makes a HoneySSHServer for each of them.
+    limiter = ConnectionLimiter.from_config("SSH")
     return await asyncssh.listen(
         host="0.0.0.0",
         port=port,
-        server_factory=lambda: HoneySSHServer(auth_manager=auth_manager),
+        server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
         server_host_keys=[HOST_KEY_PATH],
         encoding='utf-8',
     )

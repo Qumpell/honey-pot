@@ -2,6 +2,16 @@ import os
 
 HOST_KEY_PATH = os.environ.get("HP_SSH_HOST_KEY", "data/ssh_host_key")
 MAX_CONCURRENT_SESSIONS = int(os.environ.get("HP_MAX_CONNS", "50"))
+# Per protocol, like HP_MAX_CONNS. 0 turns a per-IP limit off.
+MAX_CONNS_PER_IP = int(os.environ.get("HP_MAX_CONNS_PER_IP", "10"))
+if MAX_CONNS_PER_IP < 0:
+    raise ValueError(f"HP_MAX_CONNS_PER_IP ({MAX_CONNS_PER_IP}) must not be negative")
+CONN_RATE_MAX = int(os.environ.get("HP_CONN_RATE_MAX", "30"))
+if CONN_RATE_MAX < 0:
+    raise ValueError(f"HP_CONN_RATE_MAX ({CONN_RATE_MAX}) must not be negative")
+CONN_RATE_WINDOW = int(os.environ.get("HP_CONN_RATE_WINDOW", "60"))
+if CONN_RATE_WINDOW < 1:
+    raise ValueError(f"HP_CONN_RATE_WINDOW ({CONN_RATE_WINDOW}) must be at least 1")
 MAX_COMMANDS_PER_SESSION = int(os.environ.get("HP_MAX_CMDS", "50"))
 HISTORY_LIMIT = int(os.environ.get("HP_HISTORY_LIMIT", "20"))
 MAX_COMMAND_LENGTH = int(os.environ.get("HP_MAX_CMD_LEN", "256"))
