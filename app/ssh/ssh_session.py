@@ -4,10 +4,11 @@ import codecs
 import asyncssh
 
 from app.auth_manager import AuthManager
+from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
 from app.db import log_event, PROM_SESSION_GAUGE
 from app.fake_shell import FakeShell
-from app.utils import now_iso, log, sanitize_input, EventType, UNKNOWN, SupportedProtocols, to_json, classify_command
+from app.utils import now_iso, log, sanitize_input, EventType, UNKNOWN, SupportedProtocols, to_json
 
 
 # Characters received but not yet processed, above which the connection is closed.
@@ -101,7 +102,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
     async def _log_command(self, line: str):
         # Kept from the start of the connection: asyncssh no longer knows the address once it is closed.
         peer = self.server.peer_info
-        classification = classify_command(line)
+        verdict = classify_command(line)
         await log_event(
             timestamp=now_iso(),
             src_ip=peer["ip"],
@@ -111,9 +112,9 @@ class HoneySSHSession(asyncssh.SSHServerSession):
             event_type=EventType.COMMAND,
             raw=line,
             parsed=to_json({"cmd": line}),
-            classification=classification,
+            classification=verdict.classification,
             confidence=1.0,
-            details="{}",
+            details=to_json(verdict.details()),
             headers="{}",
         )
 

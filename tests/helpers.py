@@ -26,6 +26,7 @@ async def assert_session_logged(database, protocol, port):
     assert json.loads(rows[0]["parsed"])["username"] == USERNAME
     assert rows[2]["classification"] == "honeypot_grant"
     assert (rows[3]["raw"], rows[3]["classification"]) == (COMMAND, "reconnaissance")
+    assert json.loads(rows[3]["details"]) == {"severity": "low", "tags": ["reconnaissance"]}
 
 
 def connect_ssh(port, password=GRANTED_PASSWORD):

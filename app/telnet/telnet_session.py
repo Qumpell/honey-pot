@@ -5,13 +5,14 @@ import time
 from contextlib import suppress
 
 from app.auth_manager import AuthManager
+from app.command_classifier import classify_command
 from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, \
     MAX_SESSION_DURATION
 from app.db import log_event, PROM_SESSION_GAUGE
 from app.fake_shell import FakeShell
 from app.limits import ConnectionDeadline
 from app.utils import now_iso, log, sanitize_input, EventType, SupportedProtocols, to_json, sanitize_identity, \
-    hash_secret, Classification, UNKNOWN, classify_attempt, classify_command
+    hash_secret, Classification, UNKNOWN, classify_attempt
 
 
 # Seconds a closing connection gets to take the remaining output before it is aborted.
@@ -222,7 +223,7 @@ class HoneyTelnetSession:
             self._write("\r\nSession command limit reached. Goodbye.\r\n")
             return False
 
-        classification = classify_command(line)
+        verdict = classify_command(line)
         await log_event(
             timestamp=now_iso(),
             src_ip=self.peer_info["ip"],
@@ -232,9 +233,9 @@ class HoneyTelnetSession:
             event_type=EventType.COMMAND,
             raw=line,
             parsed=to_json({"cmd": line}),
-            classification=classification,
+            classification=verdict.classification,
             confidence=1.0,
-            details="{}",
+            details=to_json(verdict.details()),
             headers="{}",
         )
 
