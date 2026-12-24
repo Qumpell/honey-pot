@@ -72,7 +72,7 @@ async def main():
     except (asyncio.CancelledError, KeyboardInterrupt):
         pass
     finally:
-        log.info("\n[SHUTDOWN] Stopping servers...")
+        log.info("[SHUTDOWN] Stopping servers...")
 
         try:
             await HoneySSHServer.close_all_sessions()

@@ -43,7 +43,7 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.conn.close()
 
     def finish(self):
-        """Close a session that is over, after exit or the command limit."""
+        """Close a connection that is over, after the command limit."""
         self.finished = True
         self.disconnect()
 
