@@ -31,12 +31,19 @@ async def start_ssh_honeypot(auth_manager: AuthManager, port=2222):
     log.info(f"[SSH] Starting fake SSH server on port {port}...")
     # One limiter for all connections: asyncssh makes a HoneySSHServer for each of them.
     limiter = ConnectionLimiter.from_config("SSH")
+    return await listen_ssh(auth_manager, limiter, host="0.0.0.0", port=port)
+
+async def listen_ssh(auth_manager: AuthManager, limiter: ConnectionLimiter, host: str, port: int):
+    """Listen for SSH with the honeypot's settings. The host key has to exist already."""
     return await asyncssh.listen(
-        host="0.0.0.0",
+        host=host,
         port=port,
         server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
         server_host_keys=[HOST_KEY_PATH],
         encoding='utf-8',
+        # A byte that is not UTF-8 is kept as \\xNN. Strict decoding would drop the connection
+        # and lose the input.
+        errors='backslashreplace',
     )
 
 async def start_telnet_honeypot(auth_manager: AuthManager, port=23):

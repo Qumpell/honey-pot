@@ -4,10 +4,9 @@ import contextlib
 import asyncssh
 import pytest
 
-from app.config import HOST_KEY_PATH
 from app.limits import ConnectionLimiter
 from app.ssh.ssh_server import HoneySSHServer
-from app.startup import ensure_host_key
+from app.startup import ensure_host_key, listen_ssh
 from tests.helpers import (
     COMMAND,
     EXIT_COMMAND,
@@ -25,16 +24,10 @@ PROMPT_END = "$ "
 
 @pytest.fixture
 async def ssh_port(database, auth_manager, grant_on_second_attempt):
-    # start_ssh_honeypot() listens on 0.0.0.0, so the test repeats its listen call on loopback.
+    # start_ssh_honeypot() listens on 0.0.0.0, so the test listens on loopback itself.
     await ensure_host_key()
     limiter = ConnectionLimiter.from_config("SSH")
-    server = await asyncssh.listen(
-        host=LOOPBACK,
-        port=0,
-        server_factory=lambda: HoneySSHServer(auth_manager=auth_manager, limiter=limiter),
-        server_host_keys=[HOST_KEY_PATH],
-        encoding="utf-8",
-    )
+    server = await listen_ssh(auth_manager, limiter, host=LOOPBACK, port=0)
     yield server.get_port()
     await HoneySSHServer.close_all_sessions()
     server.close()
