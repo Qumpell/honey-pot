@@ -6,7 +6,7 @@ import pytest
 from app.limits import ConnectionLimiter
 from app.telnet import telnet_session
 from app.telnet.telnet_server import HoneyTelnetServer
-from tests.helpers import LOOPBACK, TIMEOUT, finish_tasks, wait_until
+from tests.helpers import LOOPBACK, TIMEOUT, finish_tasks, longest_hold, wait_until
 
 
 @pytest.fixture
@@ -144,3 +144,18 @@ async def test_client_that_is_not_reading_still_times_out(start_server, timeouts
     await wait_until(lambda: server.limiter.open_connections == 1)
 
     await wait_until(lambda: server.limiter.open_connections == 0)
+
+
+async def test_blank_lines_do_not_hold_up_other_clients(start_server, open_client, monkeypatch):
+    monkeypatch.setattr("app.auth_manager.BRUTE_MIN", 1)
+    monkeypatch.setattr("app.auth_manager.BRUTE_MAX", 1)
+    _, port = await start_server()
+    client = await open_client(port)
+    client.writer.write(b"user\r\npassword\r\n")
+    await asyncio.wait_for(client.reader.readuntil(b"$ "), TIMEOUT)
+
+    async def send_blank_lines():
+        client.writer.write(b"\r\n" * 2000 + b"exit\r\n")
+        await asyncio.wait_for(client.reader.read(), TIMEOUT)
+
+    assert await longest_hold(monkeypatch, telnet_session.HoneyTelnetSession, send_blank_lines) < 10

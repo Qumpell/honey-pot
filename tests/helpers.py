@@ -65,3 +65,29 @@ async def wait_until(condition):
     async with asyncio.timeout(TIMEOUT):
         while not condition():
             await asyncio.sleep(0.01)
+
+
+async def longest_hold(monkeypatch, session_class, action):
+    """The most writes session_class made during action without any other task getting a turn."""
+    write = session_class._write
+    run = longest = 0
+
+    def counted_write(session, text):
+        nonlocal run, longest
+        run += 1
+        longest = max(longest, run)
+        write(session, text)
+
+    async def other_task():
+        nonlocal run
+        while True:
+            run = 0
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(session_class, "_write", counted_write)
+    ticker = asyncio.create_task(other_task())
+    try:
+        await action()
+    finally:
+        ticker.cancel()
+    return longest

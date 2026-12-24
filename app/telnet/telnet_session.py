@@ -211,6 +211,8 @@ class HoneyTelnetSession:
         if not line:
             self._prompt = self.shell.get_prompt()
             self._write(self._prompt)
+            # Nothing else here waits, so a run of blank lines would hold up every other client.
+            await asyncio.sleep(0)
             return True
 
         self._cmd_count += 1

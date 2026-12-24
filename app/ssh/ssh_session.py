@@ -80,6 +80,8 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         line = sanitize_input(raw_line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
         if not line:
             self._write(self._prompt)
+            # Nothing else here waits, so a run of blank lines would hold up every other client.
+            await asyncio.sleep(0)
             return
 
         self.server.command_count += 1

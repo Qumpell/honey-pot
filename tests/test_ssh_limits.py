@@ -8,7 +8,7 @@ from app.limits import ConnectionLimiter
 from app.ssh import ssh_server, ssh_session
 from app.ssh.ssh_server import HoneySSHServer
 from app.startup import ensure_host_key
-from tests.helpers import LOOPBACK, TIMEOUT, connect_ssh, finish_tasks, wait_until
+from tests.helpers import LOOPBACK, TIMEOUT, connect_ssh, finish_tasks, longest_hold, wait_until
 
 
 @pytest.fixture
@@ -255,13 +255,27 @@ async def test_a_large_script_is_recorded_up_to_the_command_limit(start_server, 
     assert await logged_commands(database) == script[:ssh_session.MAX_COMMANDS_PER_SESSION]
 
 
-async def test_blank_lines_in_front_do_not_hide_commands(start_server, database):
+async def test_blank_lines_in_front_do_not_hide_commands(start_server, database, monkeypatch):
     """Their prompts are enough output to get the connection dropped before the commands are reached."""
+    monkeypatch.setattr(ssh_server, "MAX_UNSENT_OUTPUT", 10_000)
     port = await start_server()
 
     async with connect_ssh(port) as conn:
-        process = await conn.create_process()
-        process.stdin.write("\n" * 50_000 + "whoami\nuname\nexit\nid\n")
+        # The output is left unread.
+        process = await conn.create_process(window=1024)
+        process.stdin.write("\n" * 5000 + "whoami\nuname\nexit\nid\n")
         await asyncio.wait_for(conn.wait_closed(), TIMEOUT)
 
     assert await logged_commands(database) == ["whoami", "uname", "exit"]
+
+
+async def test_blank_lines_do_not_hold_up_other_clients(start_server, monkeypatch):
+    port = await start_server()
+
+    async def send_blank_lines():
+        async with connect_ssh(port) as conn:
+            process = await conn.create_process()
+            process.stdin.write("\n" * 2000 + "exit\n")
+            await read_until_closed(process)
+
+    assert await longest_hold(monkeypatch, ssh_session.HoneySSHSession, send_blank_lines) < 10
