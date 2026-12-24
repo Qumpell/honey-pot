@@ -52,6 +52,8 @@ class Event:
     confidence: float = 0.0
     details: str = "{}"
     headers: str = "{}"
+    # The connection the event belongs to. None for a row that covers more than one.
+    session_id: str | None = None
 
 
 _ANSI_ESCAPE_RE = re.compile(

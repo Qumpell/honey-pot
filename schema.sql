@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS logs (
     classification TEXT,
     confidence REAL,
     details TEXT,
-    headers TEXT
+    headers TEXT,
+    session_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_logs_day ON logs (day);

@@ -17,6 +17,17 @@ SQLITE_PRAGMAS = [
     ("busy_timeout", "5000"), 
 ]
 
+async def _migrate(conn: aiosqlite.Connection):
+    """Bring a database made by an earlier version up to date. Older rows keep NULL in new columns."""
+    # CREATE TABLE IF NOT EXISTS leaves an existing table as it is.
+    async with conn.execute("PRAGMA table_info(logs)") as cursor:
+        columns = {row[1] for row in await cursor.fetchall()}
+    if "session_id" not in columns:
+        await conn.execute("ALTER TABLE logs ADD COLUMN session_id TEXT")
+    # Not in the schema file, which runs before the column has been added.
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_logs_session ON logs (session_id)")
+
+
 async def _apply_pragmas(conn: aiosqlite.Connection):
     for k, v in SQLITE_PRAGMAS:
         await conn.execute(f"PRAGMA {k} = {v}")
@@ -61,7 +72,8 @@ class Database:
                 classification TEXT,
                 confidence REAL,
                 details TEXT,
-                headers TEXT
+                headers TEXT,
+                session_id TEXT
             );
             CREATE TABLE IF NOT EXISTS daily_summary (
                 day TEXT PRIMARY KEY,
@@ -71,6 +83,7 @@ class Database:
                 last_seen TEXT
             );
             """)
+        await _migrate(conn)
         await conn.commit()
         self._conn = conn
         return self._conn
@@ -93,12 +106,12 @@ class Database:
             cursor = await self._conn.execute("""
                 INSERT INTO logs
                 (timestamp, day, src_ip, src_port, dst_port, protocol, event_type,
-                 raw, parsed, classification, confidence, details, headers)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 raw, parsed, classification, confidence, details, headers, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 timestamp, day, event.src_ip, event.src_port, event.dst_port, event.protocol.value,
                 event.event_type.value, event.raw, event.parsed, event.classification.value, event.confidence,
-                event.details, event.headers
+                event.details, event.headers, event.session_id
             ))
             await self._conn.commit()
             assert cursor.lastrowid is not None  # an INSERT always sets it
@@ -145,7 +158,7 @@ class Database:
         async with self._lock:
             cur = await self._conn.execute("""
                 SELECT id, timestamp, day, src_ip, src_port, dst_port, protocol,
-                       event_type, raw, parsed, classification, confidence, details, headers
+                       event_type, raw, parsed, classification, confidence, details, headers, session_id
                 FROM logs
                 ORDER BY id DESC
                 LIMIT ?

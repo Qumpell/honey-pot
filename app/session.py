@@ -5,6 +5,7 @@ write raises, as each protocol reacts to that in its own way.
 """
 import asyncio
 import time
+import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -141,6 +142,7 @@ class ClientSession:
     def __init__(self, service: SessionService, peer: Peer):
         self.service = service
         self.peer = peer
+        self.session_id = uuid.uuid4().hex
         self.start_time = time.time()
         # Counted for the whole connection, so that a new channel does not start over.
         self.command_count = 0
@@ -224,7 +226,9 @@ class ClientSession:
             if window.row_id is None:
                 window.row_id = await self._record(
                     EventType.CONNECTION_CLOSED, "Connection closed without auth",
-                    {"reason": "scan_detected"}, Classification.SCANNING, details)
+                    {"reason": "scan_detected"}, Classification.SCANNING, details,
+                    # The row counts many connections, so it belongs to no single one.
+                    in_session=False)
             else:
                 await self.service.store.update_details(window.row_id, to_json(details))
 
@@ -240,7 +244,7 @@ class ClientSession:
         await self._record(granted_event, raw, parsed, Classification.HONEYPOT_GRANT, details)
 
     async def _record(self, event_type: EventType, raw: str, parsed: dict, classification: Classification,
-                      details: dict | None = None) -> int:
+                      details: dict | None = None, *, in_session: bool = True) -> int:
         """Store one event and return its row. Every row that the service writes goes through here."""
         return await self.service.store.log_event(Event(
             timestamp=now_iso(),
@@ -255,4 +259,5 @@ class ClientSession:
             confidence=1.0,
             details=to_json(details or {}),
             headers="{}",
+            session_id=self.session_id if in_session else None,
         ))
