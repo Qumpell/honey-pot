@@ -129,7 +129,7 @@ These limits stop one client from taking over the honeypot. They do not protect 
 SSH and Telnet are looked at together. An event that matches a rule lists it under `detections` in its `details` column: `brute_force_rate`, `password_spraying`, `username_sweep`, `distributed_attempts` or `repeated_command_sequence`. A login matching `username_sweep` is also classified as that, unless it looks like an exploit.
 
 - Only login and command rows are tagged, from the event that reaches the threshold on. The ones before it are not, so count each rule once per IP rather than counting rows.
-- The state is kept in memory, is limited in size and is lost on restart. Spraying is missed if one IP uses more than 100 other passwords between two uses of the same one.
+- The state is kept in memory, is limited in size and is lost on restart. Spraying is missed if one IP uses 100 or more other passwords between two uses of the same one.
 - Rows of one connection share a `session_id`. Scan rows cover many connections and have none.
 
 ## Database Location
