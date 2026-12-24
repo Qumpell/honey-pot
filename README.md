@@ -103,6 +103,7 @@ You can configure the honeypot using environment variables defined in .env or vi
 - `HP_MAX_CMD_LEN`: Maximum command length (default: 256).
 - `HP_SESSION_TIMEOUT`: Session idle timeout in seconds (default: 300).
 - `HP_BRUTE_MIN/MAX`: Minimum/maximum attempts before granting access (default: 3/7).
+- `HP_AUTH_RETENTION`: Seconds an IP's login attempts and access grant are remembered (default: 3600).
 - `HP_DB_PATH`: Database file path (default: honeypot.db).
 - `GRAFANA_PASSWORD`: Password to grafana.
 
