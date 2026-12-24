@@ -39,7 +39,7 @@ class HoneyTelnetSession:
 
     def _write(self, text: str):
         if not self.writer.is_closing():
-            data = text.replace("\n", "\r\n").encode('utf-8')
+            data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode('utf-8')
             self.writer.write(data)
 
 
