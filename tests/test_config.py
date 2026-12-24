@@ -39,3 +39,8 @@ def test_brute_force_minimum_may_equal_the_maximum(load_config):
 def test_brute_force_minimum_above_the_maximum_is_rejected(load_config):
     with pytest.raises(ValueError, match="HP_BRUTE_MIN"):
         load_config(HP_BRUTE_MIN="8", HP_BRUTE_MAX="7")
+
+
+def test_tracked_ip_limit_must_be_positive(load_config):
+    with pytest.raises(ValueError, match="HP_MAX_TRACKED_IPS"):
+        load_config(HP_MAX_TRACKED_IPS="0")

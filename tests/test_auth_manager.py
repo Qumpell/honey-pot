@@ -75,3 +75,69 @@ async def test_close_stops_the_cleanup_task(auth_manager):
     await auth_manager.close_cleaning_task()
 
     assert auth_manager._cleanup_task.done()
+
+
+def tracked_ips(manager):
+    """Every IP that any per-IP table still holds."""
+    return set().union(
+        manager._attempts,
+        manager._thresholds,
+        manager._tried_users,
+        manager._granted,
+        manager._last_seen,
+        manager._conn_history,
+        manager._last_scan_log,
+    )
+
+
+async def connect_without_auth(manager, ip):
+    await manager.check_aggressive_scan(ip)
+    await manager.should_log_scan(ip)
+
+
+async def test_cleanup_removes_expired_scanner_ips(auth_manager, clock, monkeypatch):
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
+    for i in range(1000):
+        await connect_without_auth(auth_manager, f"10.0.{i // 256}.{i % 256}")
+
+    clock.now += 101
+    await auth_manager.cleanup_old_data()
+
+    assert tracked_ips(auth_manager) == set()
+
+
+async def test_cleanup_drops_empty_connection_histories(auth_manager, clock):
+    await auth_manager.check_aggressive_scan(IP)
+
+    clock.now += 61
+    await auth_manager.cleanup_old_data()
+
+    assert IP not in auth_manager._conn_history
+
+
+async def test_a_connection_without_auth_restarts_the_retention_period(
+        auth_manager, grant_on_second_attempt, clock, monkeypatch):
+    monkeypatch.setattr(auth_manager_module, "AUTH_RETENTION_PERIOD", 100)
+    for _ in range(2):
+        await auth_manager.register_attempt(IP, "root")
+
+    clock.now += 60
+    await auth_manager.check_aggressive_scan(IP)
+    clock.now += 60
+    await auth_manager.cleanup_old_data()
+
+    assert auth_manager.is_granted(IP)
+
+
+@pytest.mark.parametrize("visit", [
+    connect_without_auth,
+    lambda manager, ip: manager.register_attempt(ip, "root"),
+], ids=["scans", "auth attempts"])
+async def test_full_table_forgets_the_ip_seen_longest_ago(auth_manager, clock, monkeypatch, visit):
+    monkeypatch.setattr(auth_manager_module, "MAX_TRACKED_IPS", 3)
+    first, second, third, fourth = (f"198.51.100.{i}" for i in range(4))
+    for ip in (first, second, third, first, fourth):
+        await visit(auth_manager, ip)
+        clock.now += 1
+
+    assert tracked_ips(auth_manager) == {first, third, fourth}
