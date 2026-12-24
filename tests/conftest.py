@@ -78,7 +78,6 @@ async def start_server(ssh_service, monkeypatch):
         await asyncio.wait_for(server.wait_closed(), TIMEOUT)
     await finish_tasks("HoneySSHSession._process_buffer")
     await finish_tasks("HoneySSHSession._run_exec")
-    await finish_tasks("HoneySSHSession._log_command")
 
 
 @pytest.fixture

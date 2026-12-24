@@ -1,16 +1,19 @@
-"""What SSH and Telnet do the same way: decide on logins and store what clients do.
+"""What SSH and Telnet do the same way: decide on logins, run commands and store what clients do.
 
 The protocols own their connections. Nothing here writes to a client or closes anything, and a failed
 write raises, as each protocol reacts to that in its own way.
 """
 import time
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Protocol
 
 from app.auth_manager import AuthManager
+from app.command_classifier import classify_command
+from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION
 from app.fake_shell import FakeShell
 from app.utils import Classification, EventType, SupportedProtocols, classify_attempt, classify_pubkey_attempt, \
-    hash_secret, log, now_iso, sanitize_identity, to_json
+    hash_secret, log, now_iso, sanitize_identity, sanitize_input, to_json
 
 
 class EventStore(Protocol):
@@ -38,6 +41,19 @@ SSH_PROFILE = ProtocolProfile(SupportedProtocols.SSH, grant_details=True)
 TELNET_PROFILE = ProtocolProfile(SupportedProtocols.TELNET, grant_details=False)
 
 
+class Outcome(Enum):
+    BLANK = auto()  # nothing was entered
+    OUTPUT = auto()  # a command ran
+    EXIT = auto()  # a command ran that ends the shell
+    LIMIT = auto()  # one command too many: nothing was stored or run
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    outcome: Outcome
+    output: str = ""
+
+
 class SessionService:
     """One per protocol."""
 
@@ -57,6 +73,8 @@ class ClientSession:
         self.service = service
         self.peer = peer
         self.start_time = time.time()
+        # Counted for the whole connection, so that a new channel does not start over.
+        self.command_count = 0
 
     @property
     def _tag(self) -> str:
@@ -98,6 +116,25 @@ class ClientSession:
         if not self.service.auth_manager.is_granted(self.peer.ip):
             return None
         return FakeShell(log, username=username)
+
+    async def run_command(self, shell: FakeShell, raw_line: str) -> CommandResult:
+        """Store a line that was entered and run it in the fake shell."""
+        line = sanitize_input(raw_line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
+        if not line:
+            return CommandResult(Outcome.BLANK)
+
+        self.command_count += 1
+        log.info("[%s] Command received (len=%d count=%d)", self._tag, len(line), self.command_count)
+        if self.command_count > MAX_COMMANDS_PER_SESSION:
+            return CommandResult(Outcome.LIMIT)
+
+        verdict = classify_command(line)
+        await self._record(EventType.COMMAND, line, {"cmd": line}, verdict.classification, verdict.details())
+
+        output = shell.handle_line(line)
+        if output == "__EXIT__":
+            return CommandResult(Outcome.EXIT)
+        return CommandResult(Outcome.OUTPUT, output)
 
     async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
                             classification: Classification, granted: bool, attempts: int, threshold: int):

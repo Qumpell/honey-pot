@@ -3,12 +3,10 @@ import codecs
 import random
 from contextlib import suppress
 
-from app.command_classifier import classify_command
-from app.config import MAX_COMMAND_LENGTH, MAX_COMMANDS_PER_SESSION, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, \
-    MAX_SESSION_DURATION
+from app.config import MAX_COMMAND_LENGTH, SESSION_IDLE_TIMEOUT, BRUTE_MAX, HISTORY_LIMIT, MAX_SESSION_DURATION
 from app.db import log_event, PROM_SESSION_GAUGE
 from app.limits import ConnectionDeadline
-from app.session import ClientSession
+from app.session import ClientSession, Outcome
 from app.utils import now_iso, log, sanitize_input, EventType, SupportedProtocols, to_json, Classification, \
     UNKNOWN
 
@@ -22,7 +20,6 @@ class HoneyTelnetSession:
         self.reader = reader
         self.writer = writer
         self.client = client
-        self._cmd_count = 0
         self._deadline = None
         self._expired = False
         self._history = []
@@ -147,47 +144,24 @@ class HoneyTelnetSession:
         return False
 
     async def _handle_command(self, line: str):
-        line = sanitize_input(line.strip().replace("\r", ""), MAX_COMMAND_LENGTH)
-        if not line:
-            self._prompt = self.shell.get_prompt()
-            self._write(self._prompt)
-            # Nothing else here waits, so a run of blank lines would hold up every other client.
-            await asyncio.sleep(0)
-            return True
+        """Run one line. False means that the connection is over."""
+        assert self.shell is not None  # login gave the session one
+        result = await self.client.run_command(self.shell, line)
 
-        self._cmd_count += 1
-        log.info(f"[TELNET] Command received (len={len(line)} count={self._cmd_count})")
-
-        if self._cmd_count > MAX_COMMANDS_PER_SESSION:
+        if result.outcome is Outcome.LIMIT:
             self._write("\r\nSession command limit reached. Goodbye.\r\n")
             return False
-
-        verdict = classify_command(line)
-        await log_event(
-            timestamp=now_iso(),
-            src_ip=self.client.peer.ip,
-            src_port=self.client.peer.src_port,
-            dst_port=self.client.peer.dst_port,
-            protocol=SupportedProtocols.TELNET,
-            event_type=EventType.COMMAND,
-            raw=line,
-            parsed=to_json({"cmd": line}),
-            classification=verdict.classification,
-            confidence=1.0,
-            details=to_json(verdict.details()),
-            headers="{}",
-        )
-
-        res = self.shell.handle_line(line)
-
-        if res == "__EXIT__":
+        if result.outcome is Outcome.EXIT:
             self._write("\r\nlogout\r\n")
             return False
 
         self._prompt = self.shell.get_prompt()
-        if res:
-            self._write(res)
+        if result.output:
+            self._write(result.output)
         self._write(self._prompt)
+        if result.outcome is Outcome.BLANK:
+            # Nothing else here waits, so a run of blank lines would hold up every other client.
+            await asyncio.sleep(0)
         return True
 
     async def run(self):

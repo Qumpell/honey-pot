@@ -28,8 +28,6 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.service = service
         self.auth_manager = service.auth_manager
         self.auth_activity_detected = False
-        # Counted for the whole connection, so that a new channel does not start over.
-        self.command_count = 0
         # closing: run and write nothing more. finished: record nothing more either.
         self.closing = False
         self.finished = False

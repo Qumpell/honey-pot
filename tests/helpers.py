@@ -55,7 +55,6 @@ async def finish_tasks(qualname):
 async def logged_commands(database):
     await finish_tasks("HoneySSHSession._process_buffer")
     await finish_tasks("HoneySSHSession._run_exec")
-    await finish_tasks("HoneySSHSession._log_command")
     rows = reversed(await database.query_recent_logs(1000))
     return [row["raw"] for row in rows if row["event_type"] == "command"]
 

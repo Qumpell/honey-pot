@@ -10,11 +10,9 @@ import asyncssh
 import pytest
 from prometheus_client import REGISTRY
 
-from app import db, utils
-from app.ssh import ssh_session
+from app import db, session, utils
 from app.ssh.ssh_server import HoneySSHServer
 from app.stats import StatsManager
-from app.telnet import telnet_session
 from app.telnet.telnet_server import HoneyTelnetServer
 from app.utils import hash_secret
 from tests.helpers import (
@@ -321,7 +319,7 @@ async def test_telnet_exit_disconnects(telnet_port, database, command):
 
 
 async def test_telnet_command_limit_disconnects(telnet_port, database, monkeypatch):
-    monkeypatch.setattr(telnet_session, "MAX_COMMANDS_PER_SESSION", 3)
+    monkeypatch.setattr(session, "MAX_COMMANDS_PER_SESSION", 3)
 
     async with telnet_client(telnet_port) as client:
         await client.log_in()
@@ -332,7 +330,7 @@ async def test_telnet_command_limit_disconnects(telnet_port, database, monkeypat
 
 
 async def test_exec_over_the_command_limit_gets_the_message_and_no_status(ssh_port, monkeypatch):
-    monkeypatch.setattr(ssh_session, "MAX_COMMANDS_PER_SESSION", 1)
+    monkeypatch.setattr(session, "MAX_COMMANDS_PER_SESSION", 1)
 
     async with connect_ssh(ssh_port) as conn:
         result = await asyncio.wait_for(conn.run("whoami\nwhoami"), TIMEOUT)
