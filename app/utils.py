@@ -39,11 +39,27 @@ _ANSI_ESCAPE_RE = re.compile(
     r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])'
 )
 
+def _escape_unprintable(text: str) -> str:
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+class _EscapingFormatter(logging.Formatter):
+    """Messages carry attacker text, which AsyncSSH logs as received. It must not forge log lines."""
+
+    def formatMessage(self, record):
+        record.message = _escape_unprintable(record.message)
+        return super().formatMessage(record)
+
+    def formatException(self, ei):
+        # An exception may quote the attacker too, so no line of a traceback may start like a record.
+        lines = super().formatException(ei).splitlines()
+        return "\n".join("    " + _escape_unprintable(line) for line in lines)
+
 def setup_logging() -> logging.Logger:
-    logging.basicConfig(
-        level=logging.INFO,
-        format='[%(asctime)s] [%(levelname)s] %(message)s'
-    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(_EscapingFormatter('[%(asctime)s] [%(levelname)s] %(message)s'))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
     logging.getLogger("asyncssh").setLevel(logging.DEBUG)
     return logging.getLogger("honeypot")
 
