@@ -231,3 +231,13 @@ def test_hostile_password_is_classified_quickly(password):
 ])
 def test_injection_without_a_comparison_is_an_exploit_attempt(password):
     assert slow_attempt("admin", password) == Classification.EXPLOIT_ATTEMPT
+
+
+@pytest.mark.parametrize("padding, expected", [
+    (255 - len("' or 1=1"), Classification.EXPLOIT_ATTEMPT),
+    (255, Classification.PASSWORD_GUESS),
+])
+def test_only_the_first_255_characters_of_a_login_are_searched(padding, expected):
+    value = "a" * padding + "' or 1=1"
+    assert slow_attempt("admin", value) == expected
+    assert slow_attempt(value, "x") == expected

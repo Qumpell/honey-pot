@@ -117,6 +117,10 @@ _LOGIN_ONLY_PATTERNS = (
 )
 
 
+# How much of a username or password is searched. SSH clients may send far more.
+_MAX_CLASSIFIED_LOGIN = 255
+
+
 def _find_pattern(patterns, *values: str) -> str | None:
     for name, pattern in patterns:
         if any(re.search(pattern, value, re.IGNORECASE) for value in values):
@@ -129,7 +133,8 @@ def find_command_exploit(line: str) -> str | None:
 
 
 def _is_exploit_login(username: str, *secrets: str) -> bool:
-    name = _find_pattern(_EXPLOIT_PATTERNS + _LOGIN_ONLY_PATTERNS, username, *secrets)
+    values = [value[:_MAX_CLASSIFIED_LOGIN] for value in (username, *secrets)]
+    name = _find_pattern(_EXPLOIT_PATTERNS + _LOGIN_ONLY_PATTERNS, *values)
     if name:
         log.warning(f"[ALARM] Detect {name} in auth attempt from {sanitize_identity(username)}")
     return name is not None
