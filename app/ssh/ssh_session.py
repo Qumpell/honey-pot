@@ -172,6 +172,18 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self._prompt = self.shell.get_prompt()
         self._write(WELCOME_BANNER)
         self._write(self._prompt)
+        # With a terminal asyncssh edits the line, and it does nothing about Ctrl-C by itself.
+        if self._chan.get_terminal_type():
+            self._chan.register_key("\x03", self._interrupt)
+
+    def _interrupt(self, line: str, pos: int):
+        """Ctrl-C: drop the line being typed, but leave it on the screen, as a shell does."""
+        if not self._chan or self._exited or self.server.closing:
+            return line, pos
+        self.server.touch()
+        self._chan.clear_input()
+        self._write(f"{line}^C\r\n{self._prompt}")
+        return "", 0
 
     def eof_received(self):
         log.info("[SSH] EOF received")

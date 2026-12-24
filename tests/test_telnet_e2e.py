@@ -154,3 +154,31 @@ async def test_empty_password_is_still_read_as_its_own_line(telnet_server, datab
     data = USERNAME.encode() + ending + ending
 
     assert await stored_rows(telnet_server, database, [(data, None)]) == [auth_row("auth_attempt", "")]
+
+
+async def test_line_ends_are_sent_as_one_cr_and_one_lf(telnet_server, database):
+    port = telnet_server.server.sockets[0].getsockname()[1]
+    reader, writer = await asyncio.open_connection(LOOPBACK, port)
+    received = b""
+
+    async def exchange(data, marker):
+        nonlocal received
+        writer.write(data)
+        received += await asyncio.wait_for(reader.readuntil(marker), TIMEOUT)
+
+    try:
+        await exchange(b"", LOGIN_PROMPT)
+        for password in (REFUSED_PASSWORD, GRANTED_PASSWORD):
+            await exchange(f"{USERNAME}\r\n".encode(), PASSWORD_PROMPT)
+            await exchange(f"{password}\r\n".encode(),
+                           LOGIN_PROMPT if password == REFUSED_PASSWORD else PROMPT_END)
+        await exchange(b"\x03", PROMPT_END)
+        await exchange(b"A" * 257, PROMPT_END)
+        writer.write(f"{EXIT_COMMAND}\r\n".encode())
+        received += await asyncio.wait_for(reader.read(), TIMEOUT)
+    finally:
+        writer.close()
+
+    for message in (b"Login incorrect", b"^C", b"command too long", b"logout"):
+        assert message in received
+    assert b"\r\r" not in received

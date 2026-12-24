@@ -39,7 +39,7 @@ class HoneyTelnetSession:
 
     def _write(self, text: str):
         if not self.writer.is_closing():
-            data = text.replace("\n", "\r\n").encode('utf-8')
+            data = text.replace("\r\n", "\n").replace("\n", "\r\n").encode('utf-8')
             self.writer.write(data)
 
 
@@ -123,10 +123,9 @@ class HoneyTelnetSession:
             if password is None:
                 return False
 
-            await self.client.password_attempt(username, password)
-
-            # Not the result of this attempt: another connection from the address may have earned the grant.
-            self.shell = self.client.open_shell(username)
+            # Only this attempt's own grant counts, so that every shell has its auth_granted row.
+            if await self.client.password_attempt(username, password):
+                self.shell = self.client.open_shell(username)
             if self.shell:
                 self._prompt = self.shell.get_prompt()
                 # Telnet leaves a blank line before the prompt.
