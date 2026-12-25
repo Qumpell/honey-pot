@@ -35,17 +35,16 @@ async def _apply_pragmas(conn: aiosqlite.Connection):
     await conn.commit()
 
 class Database:
-    """The SQLite file. It is opened on first use, also again after close()."""
+    """The SQLite file. Queries need it to be open: they neither open it nor open it again after close()."""
 
     def __init__(self, path: str = DB_PATH):
         self.path = path
         self._conn: Optional[aiosqlite.Connection] = None
+        # Held while the connection is made, used or closed.
         self._lock = asyncio.Lock()
-        # Held while the connection is made or closed. Not _lock, which the writes hold.
-        self._open_lock = asyncio.Lock()
 
     async def open(self):
-        async with self._open_lock:
+        async with self._lock:
             if self._conn is None:
                 self._conn = await self._connect()
             return self._conn
@@ -105,13 +104,14 @@ class Database:
     async def _locked(self):
         """Hold the lock with the database open, so that close() cannot come in between."""
         async with self._lock:
-            await self.open()
+            if self._conn is None:
+                raise RuntimeError("The database is not open")
             yield
 
     async def close(self):
         # Waits for the queries under way, and for an open in progress, which would otherwise leave
         # its connection behind.
-        async with self._lock, self._open_lock:
+        async with self._lock:
             if self._conn:
                 try:
                     await self._conn.close()
