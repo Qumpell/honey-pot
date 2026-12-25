@@ -5,6 +5,10 @@ datasources:
     type: prometheus
     access: proxy
     url: http://prometheus:9090
+    basicAuth: true
+    basicAuthUser: prometheus
+    secureJsonData:
+      basicAuthPassword: $PROMETHEUS_PASSWORD
     isDefault: true
     uid: prometheus_honeypot
     editable: true
