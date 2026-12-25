@@ -84,7 +84,7 @@ class HoneySSHServer(asyncssh.SSHServer):
 
     def begin_auth(self, username):
         log.info(
-            "[SSH] begin_auth for username '%s'",
+            "[SSH] begin_auth for username %r",
             sanitize_identity(username),
         )
         return True
@@ -104,6 +104,9 @@ class HoneySSHServer(asyncssh.SSHServer):
         self.touch()
         self.auth_activity_detected = True
         return await self.client.public_key_attempt(username, normalize_str(key.get_fingerprint('sha256')))
+
+    async def auth_completed(self):
+        await self.client.login_completed()
 
     def _get_peer(self):
         peer = self.conn.get_extra_info("peername") or ()

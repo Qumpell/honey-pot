@@ -80,3 +80,61 @@ async def test_ctrl_c_at_a_terminal_drops_the_line_being_typed(start_server, dat
         await read_to_prompt()
 
     assert await logged_commands(database) == ["pwd"]
+
+
+@pytest.mark.parametrize("term_type", [None, "xterm"], ids=["no terminal", "terminal"])
+@pytest.mark.parametrize("sent, commands, status", [
+    ("whoami\n", ["whoami"], 0),
+    # A shell also runs a last line that has no newline.
+    ("whoami\nnope", ["whoami", "nope"], 127),
+    ("", [], 0),
+    ("exit 3\n", ["exit 3"], 3),
+], ids=["one line", "unfinished last line", "nothing", "exit"])
+async def test_the_end_of_piped_input_ends_the_shell(start_server, database, term_type, sent, commands, status):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process(term_type=term_type)
+        process.stdin.write(sent)
+        process.stdin.write_eof()
+        result = await asyncio.wait_for(process.wait(), TIMEOUT)
+        again = await asyncio.wait_for(conn.run("whoami"), TIMEOUT)
+
+    assert result.exit_status == status
+    # Only exit says goodbye: a real shell says nothing when its input just ends.
+    assert result.stdout.count("logout") == (1 if sent.startswith("exit") else 0)
+    assert again.stdout == "admin\n"
+    assert await logged_commands(database) == commands + ["whoami"]
+
+
+@pytest.mark.parametrize("typed, commands, status", [
+    ("\x04", [], 0),
+    ("nope\n\x04", ["nope"], 127),
+    # Nothing that follows the Ctrl-D is run.
+    ("whoami\n\x04pwd\n", ["whoami"], 0),
+    # With something typed, Ctrl-D does not log out.
+    ("who\x04ami\n\x04", ["whoami"], 0),
+], ids=["empty prompt", "after a failed command", "more typed after it", "in the middle of a line"])
+async def test_ctrl_d_at_an_empty_prompt_logs_out(start_server, database, typed, commands, status):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process(term_type="xterm")
+        process.stdin.write(typed)
+        result = await asyncio.wait_for(process.wait(), TIMEOUT)
+
+    assert result.stdout.endswith("$ logout\r\n")
+    assert result.exit_status == status
+    assert await logged_commands(database) == commands
+
+
+async def test_the_end_of_input_does_not_cut_off_a_single_command(start_server, database):
+    port = await start_server()
+
+    async with connect_ssh(port) as conn:
+        process = await conn.create_process("whoami")
+        process.stdin.write_eof()
+        result = await asyncio.wait_for(process.wait(), TIMEOUT)
+
+    assert (result.stdout, result.exit_status) == ("admin\n", 0)
+    assert await logged_commands(database) == ["whoami"]

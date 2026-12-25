@@ -82,9 +82,6 @@ class FakeShell:
         cmd = parts[0]
         args = parts[1:]
 
-        if any(x in line for x in ("curl", "wget", "chmod +x", "python", "perl", "gcc")):
-            pass
-
         if cmd in ("exit", "logout", "quit"):
             # Without an argument the status of the last command stays.
             if args:
@@ -213,22 +210,6 @@ class FakeShell:
             else:
                 actual_parts.append(p)
         return "/" + "/".join(actual_parts)
-
-    def _cmd_mkdir(self, args):
-        if not args: return "mkdir: missing operand\n"
-        path = args[0]
-        full_path = self._resolve_path(path)
-        parent = "/".join(full_path.rstrip("/").split("/")[:-1])
-        if parent == "": parent = "/"
-
-        if parent in self.fs:
-            if full_path not in self.fs:
-                self.fs[full_path] = []
-                base_name = full_path.split("/")[-1]
-                if base_name not in self.fs[parent]:
-                    self.fs[parent].append(base_name)
-            return ""
-        return f"mkdir: cannot create directory '{path}': No such file or directory\n"
 
     def _cmd_cat(self, args):
         if not args: return ""

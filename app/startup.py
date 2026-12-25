@@ -42,6 +42,14 @@ async def listen_ssh(service: SessionService, limiter: ConnectionLimiter, host: 
         # A byte that is not UTF-8 is kept as \\xNN. Strict decoding would drop the connection
         # and lose the input.
         errors='backslashreplace',
+        # The honeypot has its own limits, and records what they refuse. AsyncSSH would drop connections
+        # it never hears of, and stop a bot after six guesses.
+        max_startups=None,
+        max_auth_tries=None,
+        # SHA-1 RSA is off by default. Old clients and bots know nothing else. For the host key, '*' is every
+        # algorithm that its type has; a '+' would replace them all, unlike for client signatures.
+        server_host_key_algs='*',
+        signature_algs='+ssh-rsa',
     )
 
 async def start_telnet_honeypot(service: SessionService, limiter: ConnectionLimiter, port=23):

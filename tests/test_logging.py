@@ -1,7 +1,14 @@
 """The console log, set up as the application sets it up."""
+import logging
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
+
+from app.limits import ConnectionLimiter
+from app.session import Peer
+from app.ssh.ssh_server import HoneySSHServer
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,3 +42,23 @@ def test_no_line_of_a_traceback_looks_like_a_log_record():
     assert "    Traceback (most recent call last):" in lines
     assert "    [INFO] forged\\x1b[2J" in lines
     assert all(line.startswith("    ") for line in lines[1:])
+
+
+@pytest.mark.parametrize("username", [
+    # Looks like a login to the classifier, so that the alarm names it too.
+    "x' or '1'='1",
+    """x' or '1'="1" pass='<redacted>""",
+])
+async def test_a_username_cannot_close_its_quotes(ssh_service, caplog, username):
+    caplog.set_level(logging.INFO, logger="honeypot")
+    server = HoneySSHServer(service=ssh_service, limiter=ConnectionLimiter.from_config("SSH"))
+    client = ssh_service.open(Peer("192.0.2.1", 40000, 2222))
+
+    server.begin_auth(username)
+    await client.password_attempt(username, "secret")
+    await client.public_key_attempt(username, "SHA256:fingerprint")
+
+    named = [message for message in caplog.messages if "x' or" in message or "x\\' or" in message]
+    # begin_auth, then an alarm and an attempt line for each of the two logins.
+    assert len(named) == 5
+    assert all(repr(username) in message for message in named)

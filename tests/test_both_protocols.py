@@ -162,20 +162,92 @@ async def test_public_key_rows(ssh_port, database):
                                 preferred_auth="publickey", known_hosts=None, agent_path=None, config=None):
         pass
 
-    rows = await stored(database)
-    # One login is stored more than once today, so only the content of each row is compared.
+    # AsyncSSH asks about the key and then verifies the signature, which is still one login.
     raw = f"{USERNAME}:{fingerprint}"
     parsed = json.dumps({"username": USERNAME, "pub_key": fingerprint})
-    assert {row[:6] + row[7:] for row in rows} == {
-        ("ssh", LOOPBACK, "auth_attempt_pubkey", raw, parsed, "pubkey_guess", "{}"),
-        ("ssh", LOOPBACK, "auth_granted_pubkey", raw, parsed, "honeypot_grant", "{}"),
-    }
-    for row in rows:
-        details = json.loads(row[6])
-        if row[2] == "auth_granted_pubkey":
-            assert set(details) == {"attempts", "threshold"} and details["threshold"] == 1
-        else:
-            assert details == {}
+    grant = json.dumps({"attempts": 1, "threshold": 1})
+    assert await stored(database) == [
+        ("ssh", LOOPBACK, "auth_attempt_pubkey", raw, parsed, "pubkey_guess", "{}", "{}"),
+        ("ssh", LOOPBACK, "auth_granted_pubkey", raw, parsed, "honeypot_grant", grant, "{}"),
+    ]
+
+
+async def event_types(database):
+    return [row[2] for row in await stored(database)]
+
+
+def open_ssh_client(ssh_service):
+    return ssh_service.open(session.Peer(LOOPBACK, 40000, 2222))
+
+
+async def test_a_key_counts_once_towards_the_grant(ssh_service, database, grant_on_second_attempt):
+    client = open_ssh_client(ssh_service)
+
+    assert not await client.public_key_attempt(USERNAME, "SHA256:first")
+    assert not await client.public_key_attempt(USERNAME, "SHA256:first")
+    assert await client.public_key_attempt(USERNAME, "SHA256:second")
+
+    assert await event_types(database) == ["auth_attempt_pubkey"] * 2
+
+
+async def test_a_key_offered_for_another_username_is_another_attempt(ssh_service, database):
+    client = open_ssh_client(ssh_service)
+
+    await client.public_key_attempt("root", "SHA256:first")
+    await client.public_key_attempt("admin", "SHA256:first")
+
+    assert await event_types(database) == ["auth_attempt_pubkey"] * 2
+
+
+async def test_a_key_grant_is_stored_when_the_login_completes(ssh_service, database):
+    client = open_ssh_client(ssh_service)
+
+    # A client may ask about a key and never prove that it holds it.
+    assert await client.public_key_attempt(USERNAME, "SHA256:first")
+    assert await event_types(database) == ["auth_attempt_pubkey"]
+
+    await client.login_completed()
+
+    assert await event_types(database) == ["auth_attempt_pubkey", "auth_granted_pubkey"]
+
+
+async def test_a_password_login_is_not_also_a_key_grant(ssh_service, database):
+    client = open_ssh_client(ssh_service)
+
+    await client.public_key_attempt(USERNAME, "SHA256:first")
+    await client.password_attempt(USERNAME, GRANTED_PASSWORD)
+    await client.login_completed()
+
+    assert await event_types(database) == ["auth_attempt_pubkey", "auth_attempt", "auth_granted"]
+
+
+async def test_a_password_attempt_cut_off_while_being_stored_is_still_stored(ssh_service, database):
+    client = open_ssh_client(ssh_service)
+
+    async with database._lock:
+        attempt = asyncio.create_task(client.password_attempt(USERNAME, GRANTED_PASSWORD))
+        await asyncio.sleep(0.01)
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+
+    # No grant row: the client never got an answer, so there was no login.
+    assert await event_types(database) == ["auth_attempt"]
+
+
+async def test_a_key_attempt_cut_off_while_being_stored_is_still_stored_once(ssh_service, database):
+    client = open_ssh_client(ssh_service)
+
+    # AsyncSSH cancels a request when the client sends the next one without waiting for the answer.
+    async with database._lock:
+        first = asyncio.create_task(client.public_key_attempt(USERNAME, "SHA256:first"))
+        await asyncio.sleep(0.01)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+    await client.public_key_attempt(USERNAME, "SHA256:first")
+
+    assert await event_types(database) == ["auth_attempt_pubkey"]
 
 
 def scan_row(protocol):
