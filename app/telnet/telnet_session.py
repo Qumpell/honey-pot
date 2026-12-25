@@ -1,5 +1,4 @@
 import asyncio
-import codecs
 import random
 from contextlib import suppress
 
@@ -26,7 +25,6 @@ class HoneyTelnetSession:
         self._history_index = 0
         # A line that ended with CR may still be followed by the LF or NUL that belongs to it.
         self._after_cr = False
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         self.shell = None
         self._prompt = ""
         self._closed = False
@@ -173,11 +171,6 @@ class HoneyTelnetSession:
                 if line is None:
                     break
 
-                if line == "__CTRL_C__":
-                    self._prompt = self.shell.get_prompt()
-                    self._write(self._prompt)
-                    continue
-
                 continue_session = await self._handle_command(line)
                 if not continue_session:
                     break
@@ -269,7 +262,8 @@ class HoneyTelnetSession:
         try:
             cmd = await self.reader.read(1)
             if cmd == b'\xf4':
-                if echo:
+                # There is no shell yet at the login prompt.
+                if echo and self.shell:
                     self._prompt = self.shell.get_prompt()
                     self._write("^C\r\n")
                 return "__CTRL_C__"

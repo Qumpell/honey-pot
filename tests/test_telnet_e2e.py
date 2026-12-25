@@ -182,3 +182,23 @@ async def test_line_ends_are_sent_as_one_cr_and_one_lf(telnet_server, database):
     for message in (b"Login incorrect", b"^C", b"command too long", b"logout"):
         assert message in received
     assert b"\r\r" not in received
+
+
+# The interrupt key, and the Telnet command that stands for it (IAC IP).
+@pytest.mark.parametrize("interrupt", [b"\x03", b"\xff\xf4"], ids=["ctrl-c", "iac-ip"])
+async def test_an_interrupt_at_the_login_prompt_drops_the_typed_username(telnet_server, database, interrupt):
+    chunks = [
+        (b"junk" + interrupt, LOGIN_PROMPT),
+        (f"{USERNAME}\r\n".encode(), PASSWORD_PROMPT),
+        (f"{REFUSED_PASSWORD}\r\n".encode(), None),
+    ]
+
+    assert await stored_rows(telnet_server, database, chunks) == [auth_row("auth_attempt", REFUSED_PASSWORD)]
+
+
+@pytest.mark.parametrize("interrupt", [b"\x03", b"\xff\xf4"], ids=["ctrl-c", "iac-ip"])
+async def test_an_interrupt_in_the_shell_drops_the_typed_command(telnet_server, database, interrupt):
+    chunks = [(line.encode() + b"\r\n", answer) for line, answer in zip(SESSION_LINES[:4], ANSWERS)]
+    chunks += [(b"junk" + interrupt, PROMPT_END), (b"pwd\r\n", PROMPT_END)]
+
+    assert await stored_rows(telnet_server, database, chunks) == SESSION_ROWS[:3] + [("command", "pwd")]

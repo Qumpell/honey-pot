@@ -1,5 +1,4 @@
 import asyncio
-import codecs
 
 import asyncssh
 
@@ -18,7 +17,6 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self.server = server
         self._chan = None
         self._buffer = ""
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         self.shell = None
         self._prompt = ""
         # Set on a channel that was opened to run one command instead of a shell.
@@ -44,20 +42,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         # Input to a single command is not more commands, and after exit there is no shell to take any.
         if self._exec_command is not None or self._exited:
             return
-        if isinstance(data, bytes):
-            if data == b'\x03':
-                self._buffer = ""
-                self._prompt = self.shell.get_prompt()
-                self._write("^C\r\n" + self._prompt)
-                return
-
-            try:
-                self._buffer += self._decoder.decode(data)
-            except UnicodeDecodeError:
-                pass
-
-        else:
-            self._buffer += str(data)
+        self._buffer += data
         if len(self._buffer) > MAX_PENDING_INPUT:
             log.warning("[SSH] Too much unprocessed input from %s, closing", self.server.client.peer.ip)
             self.server.disconnect()
