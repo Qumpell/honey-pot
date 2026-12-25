@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
+from app.config import ASYNCSSH_LOG_LEVEL, LOG_LEVEL
+
 # Seconds that shutdown waits for tasks that may still be storing events.
 SHUTDOWN_GRACE = 2
 
@@ -90,8 +92,8 @@ class _EscapingFormatter(logging.Formatter):
 def setup_logging() -> logging.Logger:
     handler = logging.StreamHandler()
     handler.setFormatter(_EscapingFormatter('[%(asctime)s] [%(levelname)s] %(message)s'))
-    logging.basicConfig(level=logging.INFO, handlers=[handler])
-    logging.getLogger("asyncssh").setLevel(logging.DEBUG)
+    logging.basicConfig(level=LOG_LEVEL, handlers=[handler])
+    logging.getLogger("asyncssh").setLevel(ASYNCSSH_LOG_LEVEL)
     return logging.getLogger("honeypot")
 
 

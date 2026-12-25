@@ -1,5 +1,21 @@
 import os
 
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def _log_level(name: str, default: str) -> str:
+    value = os.environ.get(name) or default
+    if value.upper() not in _LOG_LEVELS:
+        raise ValueError(f"{name} ({value!r}) must be one of {', '.join(_LOG_LEVELS)}")
+    return value.upper()
+
+
+LOG_LEVEL = _log_level("HP_LOG_LEVEL", "INFO")
+# AsyncSSH writes several lines for every connection, so unless it is set it stays at WARNING or above.
+ASYNCSSH_LOG_LEVEL = _log_level("HP_ASYNCSSH_LOG_LEVEL",
+                                max("WARNING", LOG_LEVEL, key=_LOG_LEVELS.index))
+
+
 HOST_KEY_PATH = os.environ.get("HP_SSH_HOST_KEY", "data/ssh_host_key")
 MAX_CONCURRENT_SESSIONS = int(os.environ.get("HP_MAX_CONNS", "50"))
 # Per protocol, like HP_MAX_CONNS. 0 turns a per-IP limit off.

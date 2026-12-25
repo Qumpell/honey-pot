@@ -1,5 +1,6 @@
 """The console log, set up as the application sets it up."""
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -13,11 +14,87 @@ from app.ssh.ssh_server import HoneySSHServer
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def log_lines(script):
+def run_logging(script, **env):
     """Run script in a new interpreter, as pytest adds log handlers of its own to this one."""
-    done = subprocess.run([sys.executable, "-c", "import logging, app.utils\n" + script], cwd=ROOT,
-                          capture_output=True, text=True, check=True, timeout=60)
+    return subprocess.run([sys.executable, "-c", "import logging, app.utils\n" + script], cwd=ROOT,
+                          env={**os.environ, **env}, capture_output=True, text=True, timeout=60)
+
+
+def log_lines(script, **env):
+    done = run_logging(script, **env)
+    assert done.returncode == 0, done.stderr
     return done.stderr.splitlines()
+
+
+# One SSH login and command over loopback. Nothing here logs, and asyncio, whose messages differ between
+# platforms, is silenced, so every line is AsyncSSH's.
+SSH_SESSION = """
+import asyncio, asyncssh
+logging.getLogger("asyncio").setLevel(logging.WARNING)
+
+class Server(asyncssh.SSHServer):
+    def begin_auth(self, username):
+        return False
+
+async def main():
+    server = await asyncssh.listen("127.0.0.1", 0, server_factory=Server,
+                                   server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+                                   process_factory=lambda process: process.exit(0))
+    async with asyncssh.connect("127.0.0.1", server.get_port(), username="admin", known_hosts=None,
+                                client_keys=None, agent_path=None, config=None) as connection:
+        await connection.run("whoami")
+    server.close()
+    await server.wait_closed()
+
+asyncio.run(main())
+"""
+
+
+def test_asyncssh_is_quiet_by_default():
+    assert log_lines(SSH_SESSION) == []
+
+
+@pytest.mark.parametrize("level", ["DEBUG", "INFO"])
+def test_the_application_level_does_not_turn_asyncssh_up(level):
+    assert log_lines(SSH_SESSION, HP_LOG_LEVEL=level) == []
+
+
+def test_asyncssh_debug_output_can_be_switched_on():
+    lines = log_lines(SSH_SESSION, HP_ASYNCSSH_LOG_LEVEL="DEBUG")
+
+    assert any("[DEBUG]" in line for line in lines)
+    assert any("[INFO]" in line for line in lines)
+
+
+@pytest.mark.parametrize(("env", "application", "ssh_library"), [
+    ({}, "INFO", "WARNING"),
+    ({"HP_LOG_LEVEL": "debug"}, "DEBUG", "WARNING"),
+    ({"HP_LOG_LEVEL": "WARNING"}, "WARNING", "WARNING"),
+    ({"HP_LOG_LEVEL": "ERROR"}, "ERROR", "ERROR"),
+    ({"HP_LOG_LEVEL": "ERROR", "HP_ASYNCSSH_LOG_LEVEL": "info"}, "ERROR", "INFO"),
+    ({"HP_LOG_LEVEL": "", "HP_ASYNCSSH_LOG_LEVEL": ""}, "INFO", "WARNING"),
+])
+def test_log_levels(env, application, ssh_library):
+    lines = log_lines(
+        "for name in ('honeypot', 'asyncssh'):\n"
+        "    for level in (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR):\n"
+        "        logging.getLogger(name).log(level, '%s %s', name, logging.getLevelName(level))\n",
+        **env,
+    )
+
+    order = ["DEBUG", "INFO", "WARNING", "ERROR"]
+    written = [line.split("] ", 2)[2] for line in lines]
+    assert written == [f"{name} {level}"
+                       for name, lowest in (("honeypot", application), ("asyncssh", ssh_library))
+                       for level in order[order.index(lowest):]]
+
+
+@pytest.mark.parametrize("name", ["HP_LOG_LEVEL", "HP_ASYNCSSH_LOG_LEVEL"])
+def test_an_unknown_log_level_stops_startup(name):
+    done = run_logging("", **{name: "verbose"})
+
+    assert done.returncode != 0
+    assert f"{name} ('verbose') must be one of" in done.stderr
 
 
 def test_a_message_cannot_start_a_new_line():

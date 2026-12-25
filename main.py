@@ -94,7 +94,7 @@ async def main():
             log.error(f"Final stats flush error: {e}")
 
         await database.close()
-        print("[SHUTDOWN] Cleanup complete. Exit.")
+        log.info("[SHUTDOWN] Cleanup complete. Exit.")
 
 
 if __name__ == "__main__":
