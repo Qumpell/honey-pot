@@ -1,54 +1,118 @@
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-hardening: &hardening
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+
 services:
   honeypot:
+    <<: *hardening
     build: .
     container_name: honeypot_app
     restart: always
     ports:
       - "22:2222"   # SSH
       - "23:2223"   # Telnet
+    # HP_* settings. Kept apart from .env, which holds the Grafana password.
     env_file:
-      - .env
+      - path: honeypot.env
+        required: false
     volumes:
       - ./data:/app/data
-      - ./logs:/app/logs
+    read_only: true
+    # No /dev/shm, which would be writable.
+    ipc: none
     networks:
-      - honeynet
+      - public
+      - metrics
+    logging: *logging
     deploy:
       resources:
         limits:
           memory: 512M
           cpus: '0.5'
 
+  # Runs once on each "up": turns PROMETHEUS_PASSWORD into the hashed password file that Prometheus reads.
+  prometheus-password:
+    <<: *hardening
+    image: httpd:2.4.72-alpine
+    container_name: honeypot_prometheus_password
+    restart: "no"
+    read_only: true
+    network_mode: none
+    environment:
+      - PASSWORD=${PROMETHEUS_PASSWORD:?set PROMETHEUS_PASSWORD in .env}
+    volumes:
+      - prometheus_web:/web
+    # $$ is a literal $ here.
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -eu
+        hash=$$(printf '%s' "$$PASSWORD" | htpasswd -niBC 10 prometheus | cut -d: -f2)
+        [ -n "$$hash" ]
+        printf 'basic_auth_users:\n  prometheus: "%s"\n' "$$hash" > /web/web.yml
+        chmod 644 /web/web.yml
+    logging: *logging
+
   prometheus:
-    image: prom/prometheus:latest
+    <<: *hardening
+    image: prom/prometheus:v3.17.0
     container_name: honeypot_prometheus
     restart: unless-stopped
+    depends_on:
+      prometheus-password:
+        condition: service_completed_successfully
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.config.file=/etc/prometheus/web/web.yml
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_web:/etc/prometheus/web:ro
       - prometheus_data:/prometheus
     networks:
-      - honeynet
+      - metrics
+      - dashboards
+    logging: *logging
 
   grafana:
-    image: grafana/grafana:latest
+    <<: *hardening
+    image: grafana/grafana:13.4.1
     container_name: honeypot_grafana
     restart: unless-stopped
     ports:
       - "127.0.0.1:3000:3000"
     environment:
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - PROMETHEUS_PASSWORD=${PROMETHEUS_PASSWORD}
       - TZ=Europe/Warsaw
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./grafana/provisioning/datasources/prometheus.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml
-      - ./grafana/provisioning/dashboards/dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml
-      - ./grafana/dashboards/honeypot.json:/etc/grafana/provisioning/dashboards/honeypot.json
+      - ./grafana/provisioning/datasources/prometheus.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+      - ./grafana/provisioning/dashboards/dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
+      - ./grafana/dashboards/honeypot.json:/etc/grafana/provisioning/dashboards/honeypot.json:ro
     networks:
-          - honeynet
+      - dashboards
+      - grafana_ui
+    logging: *logging
+
+# A published port needs a network that is not internal.
 networks:
-  honeynet:
-    driver: bridge
+  public:           # the SSH and Telnet ports
+  metrics:          # Prometheus reads the honeypot
+    internal: true
+  dashboards:       # Grafana reads Prometheus
+    internal: true
+  grafana_ui:       # the Grafana port
 
 volumes:
   prometheus_data:
+  prometheus_web:
   grafana_data:

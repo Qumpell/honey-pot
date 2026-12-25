@@ -15,7 +15,6 @@ class HoneyTelnetServer:
         self._handlers = set()
 
     async def start(self, host="0.0.0.0", port=23):
-        log.info(f"[TELNET] Starting fake Telnet server on port {port}...")
         self.server = await asyncio.start_server(
             self._handle_connection,
             host=host,
