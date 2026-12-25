@@ -23,6 +23,8 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         self._exec_command = None
         # Set by exit: this channel runs nothing more.
         self._exited = False
+        # Set by the end of the input, or Ctrl-D: nothing more is taken.
+        self._input_ended = False
         self._process_lock = asyncio.Lock()
 
     def connection_made(self, chan):
@@ -40,7 +42,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
             return
         self.server.touch()
         # Input to a single command is not more commands, and after exit there is no shell to take any.
-        if self._exec_command is not None or self._exited:
+        if self._exec_command is not None or self._exited or self._input_ended:
             return
         self._buffer += data
         if len(self._buffer) > MAX_PENDING_INPUT:
@@ -73,6 +75,24 @@ class HoneySSHSession(asyncssh.SSHServerSession):
                     if self.server.finished or self._exited:
                         break
                     await self._handle_line(raw_line)
+
+    def _end_input(self, farewell: str = ""):
+        """Log out once what has arrived has been run."""
+        # A single command takes no input, and closes its channel itself.
+        if not self.shell or self._exec_command is not None or self._input_ended:
+            return
+        self._input_ended = True
+        self.server.run_input_task(self._finish_shell(farewell))
+
+    async def _finish_shell(self, farewell: str):
+        # A shell also runs a last line that has no newline.
+        if self._buffer and not self._buffer.endswith("\n"):
+            self._buffer += "\n"
+        await self._process_buffer()
+        # exit and the command limit have closed the channel already.
+        if not self._exited and not self.server.finished:
+            self._write(farewell)
+            self._exit_channel()
 
     async def _handle_line(self, raw_line: str):
         if not self.shell:
@@ -165,7 +185,14 @@ class HoneySSHSession(asyncssh.SSHServerSession):
 
     def eof_received(self):
         log.info("[SSH] EOF received")
+        self._end_input()
+        # Kept open for the output of what is still being run.
         return True
+
+    def soft_eof_received(self):
+        """Ctrl-D on an empty line of a terminal."""
+        self.server.touch()
+        self._end_input("logout\r\n")
 
     def connection_lost(self, exc):
         log.info("[SSH] Session closed")
