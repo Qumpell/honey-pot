@@ -223,7 +223,7 @@ def classify_pubkey_attempt(username, username_sweep) -> Classification:
 async def finish_or_cancel(tasks: set[asyncio.Task]):
     """Wait for tasks and cancel those still running after SHUTDOWN_GRACE.
 
-    One that outlived the database would open it again.
+    One that outlived the database could not store its event.
     """
     if not tasks:
         return

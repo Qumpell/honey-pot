@@ -109,6 +109,7 @@ async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monke
     path = str(tmp_path / "main.db")
     # What an earlier run left in today's summary, which main() has to carry on from.
     earlier = db.Database(path)
+    await earlier.open()
     today, seen = datetime.now().strftime("%Y-%m-%d"), now_iso()
     await earlier.upsert_daily_summary(today, {"scanning": 10}, seen, seen, 10)
     await earlier.close()
@@ -216,7 +217,7 @@ async def test_shutdown_cancels_a_write_that_takes_too_long(tmp_path, monkeypatc
         await asyncio.wait_for(writing.wait(), TIMEOUT)
         await stop_main(app)
 
-        # One left running would open the database again after it was closed.
+        # One left running would find the database closed.
         assert tasks_running(qualname) == []
 
 

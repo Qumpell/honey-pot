@@ -178,11 +178,25 @@ async def test_closing_waits_for_a_write_in_progress(tmp_path):
 
     await database.close()
 
+    assert await writing == 1
+    await database.open()
     try:
-        assert await writing == 1
         assert await stored(database) == [("last", None)]
     finally:
         await database.close()
+
+
+async def test_a_closed_database_is_not_opened_by_a_query(tmp_path, connections):
+    database = db.Database(str(tmp_path / "honeypot.db"))
+    with pytest.raises(RuntimeError, match="not open"):
+        await database.log_event(event("too early"))
+
+    await database.open()
+    await database.close()
+    with pytest.raises(RuntimeError, match="not open"):
+        await database.log_event(event("too late"))
+
+    assert len(connections) == 1
 
 
 async def test_an_event_is_counted_by_the_time_it_is_stored(database):

@@ -38,7 +38,7 @@ async def database(tmp_path):
     database = db.Database(str(tmp_path / "honeypot.db"))
     await database.open()
     yield database
-    # A write after close() would open the database again and leave it open.
+    # A write after close() would fail.
     await finish_tasks("HoneySSHServer._log_scan_event")
     await database.close()
 
