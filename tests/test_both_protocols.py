@@ -221,6 +221,20 @@ async def test_a_password_login_is_not_also_a_key_grant(ssh_service, database):
     assert await event_types(database) == ["auth_attempt_pubkey", "auth_attempt", "auth_granted"]
 
 
+async def test_a_password_attempt_cut_off_while_being_stored_is_still_stored(ssh_service, database):
+    client = open_ssh_client(ssh_service)
+
+    async with database._lock:
+        attempt = asyncio.create_task(client.password_attempt(USERNAME, GRANTED_PASSWORD))
+        await asyncio.sleep(0.01)
+        attempt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await attempt
+
+    # No grant row: the client never got an answer, so there was no login.
+    assert await event_types(database) == ["auth_attempt"]
+
+
 async def test_a_key_attempt_cut_off_while_being_stored_is_still_stored_once(ssh_service, database):
     client = open_ssh_client(ssh_service)
 

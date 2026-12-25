@@ -194,8 +194,10 @@ class ClientSession:
 
         raw = f"{name}:{password_hash}"
         parsed = {"username": name, "password_hash": password_hash}
-        await self._record(EventType.AUTH_ATTEMPT, raw, parsed, classification,
-                           _with_detections({}, detections))
+        # Shielded: AsyncSSH cancels this request if the client sends the next one without waiting, and the
+        # attempt has been counted already.
+        await asyncio.shield(self._record(EventType.AUTH_ATTEMPT, raw, parsed, classification,
+                                          _with_detections({}, detections)))
         if granted:
             await self._record_grant(EventType.AUTH_GRANTED, raw, parsed, attempts, threshold)
         return granted
