@@ -10,6 +10,8 @@ import pytest
 from app.limits import ConnectionLimiter
 from app.session import Peer
 from app.ssh.ssh_server import HoneySSHServer
+from app.startup import start_telnet_honeypot
+from app.telnet.telnet_server import HoneyTelnetServer
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -139,3 +141,19 @@ async def test_a_username_cannot_close_its_quotes(ssh_service, caplog, username)
     # begin_auth, then an alarm and an attempt line for each of the two logins.
     assert len(named) == 5
     assert all(repr(username) in message for message in named)
+
+
+async def test_the_telnet_server_start_is_logged_once(telnet_service, caplog, monkeypatch):
+    start = HoneyTelnetServer.start
+
+    async def start_on_loopback(server, host, port):
+        return await start(server, host="127.0.0.1", port=port)
+
+    # start_telnet_honeypot listens on every interface, which a test must not do.
+    monkeypatch.setattr(HoneyTelnetServer, "start", start_on_loopback)
+    caplog.set_level(logging.INFO, logger="honeypot")
+
+    server = await start_telnet_honeypot(telnet_service, ConnectionLimiter.from_config("TELNET"), port=0)
+    await server.stop()
+
+    assert len([message for message in caplog.messages if "Starting fake Telnet server" in message]) == 1
