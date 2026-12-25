@@ -185,11 +185,15 @@ class HoneyTelnetSession:
         except Exception as e:
             log.error(f"[TELNET] Session error: {e}")
         finally:
-            if not self.auth_activity_detected:
-                await self.client.record_scan(self.arrived)
-            PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
-            self._deadline.cancel()
-            await self._close()
+            try:
+                if not self.auth_activity_detected:
+                    await self.client.record_scan(self.arrived)
+            except Exception as e:
+                log.error("[TELNET] Error logging scan event: %s", e)
+            finally:
+                PROM_SESSION_GAUGE.labels(protocol=SupportedProtocols.TELNET.value).dec()
+                self._deadline.cancel()
+                await self._close()
 
     def _start_close(self):
         if self._closed:

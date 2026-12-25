@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from typing import Optional, Dict
 from prometheus_client import Gauge
 import aiosqlite
@@ -100,9 +101,17 @@ class Database:
         await _migrate(conn)
         await conn.commit()
 
+    @asynccontextmanager
+    async def _locked(self):
+        """Hold the lock with the database open, so that close() cannot come in between."""
+        async with self._lock:
+            await self.open()
+            yield
+
     async def close(self):
-        # Waits for an open in progress, which would otherwise leave its connection behind.
-        async with self._open_lock:
+        # Waits for the queries under way, and for an open in progress, which would otherwise leave
+        # its connection behind.
+        async with self._lock, self._open_lock:
             if self._conn:
                 try:
                     await self._conn.close()
@@ -111,12 +120,9 @@ class Database:
                 self._conn = None
 
     async def log_event(self, event: Event) -> int:
-        if self._conn is None:
-            await self.open()
-
         timestamp = event.timestamp
         day = timestamp.split("T")[0] if "T" in timestamp else timestamp[:10]
-        async with self._lock:
+        async with self._locked():
             cursor = await self._conn.execute("""
                 INSERT INTO logs
                 (timestamp, day, src_ip, src_port, dst_port, protocol, event_type,
@@ -133,9 +139,7 @@ class Database:
 
     async def update_details(self, row_id: int, details: str):
         """Replace the details of a stored event."""
-        if self._conn is None:
-            await self.open()
-        async with self._lock:
+        async with self._locked():
             await self._conn.execute("UPDATE logs SET details = ? WHERE id = ?", (details, row_id))
             await self._conn.commit()
 
@@ -144,11 +148,8 @@ class Database:
                                          first_seen: Optional[str],
                                          last_seen: Optional[str],
                                          total: int):
-        if self._conn is None:
-            await self.open()
-
         by_class_json = json.dumps(counts)
-        async with self._lock:
+        async with self._locked():
             try:
                 await self._conn.execute("""
                     INSERT INTO daily_summary (day, total_events, by_class, first_seen, last_seen)
@@ -167,9 +168,7 @@ class Database:
             await self._conn.commit()
 
     async def query_recent_logs(self, limit: int = 50):
-        if self._conn is None:
-            await self.open()
-        async with self._lock:
+        async with self._locked():
             cur = await self._conn.execute("""
                 SELECT id, timestamp, day, src_ip, src_port, dst_port, protocol,
                        event_type, raw, parsed, classification, confidence, details, headers, session_id
@@ -184,9 +183,7 @@ class Database:
             return result
 
     async def query_logs_by_type(self, event_type: str, limit: int = 100):
-        if self._conn is None:
-            await self.open()
-        async with self._lock:
+        async with self._locked():
             cur = await self._conn.execute("""
                 SELECT id, timestamp, src_ip, raw, parsed, classification FROM logs
                 WHERE event_type = ?
@@ -199,10 +196,7 @@ class Database:
             return res
 
     async def get_daily_summary(self, day: str):
-        if self._conn is None:
-            await self.open()
-
-        async with self._lock:
+        async with self._locked():
             async with self._conn.execute(
                     "SELECT total_events, by_class, first_seen, last_seen FROM daily_summary WHERE day = ?",
                     (day,)

@@ -3,7 +3,7 @@ import asyncio
 from app.limits import ConnectionLimiter
 from app.session import Peer, SessionService
 from app.telnet.telnet_session import HoneyTelnetSession
-from app.utils import log, UNKNOWN
+from app.utils import log, UNKNOWN, finish_or_cancel
 
 class HoneyTelnetServer:
     def __init__(self, service: SessionService, limiter: ConnectionLimiter | None = None):
@@ -44,9 +44,7 @@ class HoneyTelnetServer:
                 )
             except asyncio.TimeoutError:
                 log.warning("[TELNET] Some sessions did not close in time, proceeding to shutdown")
-        if self._handlers:
-            # Unlike wait_for(), wait() leaves a slow one running.
-            await asyncio.wait(self._handlers, timeout=2.0)
+        await finish_or_cancel(self._handlers)
         try:
             await asyncio.wait_for(self.server.wait_closed(), timeout=1.0)
         except asyncio.TimeoutError:

@@ -64,14 +64,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
             # What has arrived is still recorded, including a last line that never ended.
             self._buffer += "\n"
         if "\n" in self._buffer:
-            self._start_task(self._process_buffer())
-
-    def _start_task(self, coroutine):
-        task = asyncio.create_task(coroutine)
-        task.add_done_callback(
-            lambda t: log.error(f"Buffer error: {t.exception()}")
-            if t.exception() else None
-        )
+            self.server.run_input_task(self._process_buffer())
 
     async def _run_exec(self, command: str):
         # Each line is a command, with the same limits as a typed one.
@@ -166,7 +159,7 @@ class HoneySSHSession(asyncssh.SSHServerSession):
         # Output and exit status may only follow the reply that accepts the request. asyncssh also
         # converts newlines for a terminal from here on only.
         if self._exec_command is not None:
-            self._start_task(self._run_exec(self._exec_command))
+            self.server.run_input_task(self._run_exec(self._exec_command))
             return
 
         self._prompt = self.shell.get_prompt()

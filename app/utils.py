@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -7,6 +8,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
+# Seconds that shutdown waits for tasks that may still be storing events.
+SHUTDOWN_GRACE = 2
+
 
 class EventType(Enum):
     AUTH_ATTEMPT = "auth_attempt"
@@ -15,6 +19,7 @@ class EventType(Enum):
     AUTH_GRANTED_PUBKEY = "auth_granted_pubkey"
     COMMAND = "command"
     CONNECTION_CLOSED = "connection_lost"
+
 
 class Classification(Enum):
     PASSWORD_GUESS = "password_guess"
@@ -30,9 +35,11 @@ class Classification(Enum):
     CRITICAL_ACTIVITY = "critical_activity"
     UNKNOWN = "unknown"
 
+
 class SupportedProtocols(Enum):
     SSH = "ssh"
     TELNET = "telnet"
+
 
 UNKNOWN = "unknown"
 
@@ -60,10 +67,12 @@ _ANSI_ESCAPE_RE = re.compile(
     r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])'
 )
 
+
 def _escape_unprintable(text: str) -> str:
     if text.isprintable():
         return text
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
 
 class _EscapingFormatter(logging.Formatter):
     """Messages carry attacker text, which AsyncSSH logs as received. It must not forge log lines."""
@@ -77,6 +86,7 @@ class _EscapingFormatter(logging.Formatter):
         lines = super().formatException(ei).splitlines()
         return "\n".join("    " + _escape_unprintable(line) for line in lines)
 
+
 def setup_logging() -> logging.Logger:
     handler = logging.StreamHandler()
     handler.setFormatter(_EscapingFormatter('[%(asctime)s] [%(levelname)s] %(message)s'))
@@ -84,13 +94,17 @@ def setup_logging() -> logging.Logger:
     logging.getLogger("asyncssh").setLevel(logging.DEBUG)
     return logging.getLogger("honeypot")
 
+
 log = setup_logging()
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
-def is_blank(s :str) -> bool:
+
+def is_blank(s: str) -> bool:
     return s is None or s.strip() == ""
+
 
 def to_json(data):
     try:
@@ -99,19 +113,22 @@ def to_json(data):
         log.error("Should never happen. Failed to convert {} to JSON".format(data))
         return "{}"
 
-def sanitize_input(value: str, max_len: int=1024) -> str:
+
+def sanitize_input(value: str, max_len: int = 1024) -> str:
     value = normalize_str(value)
     value = value[:max_len]
     value = value.replace('\x00', '')
     value = _ANSI_ESCAPE_RE.sub("", value)
     return "".join(c if c.isprintable() else " " for c in value)
 
-def normalize_str(value:object) -> str:
+
+def normalize_str(value: object) -> str:
     if value is None:
         return ""
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
     return str(value)
+
 
 def hash_secret(value: str) -> str:
     if not value:
@@ -121,12 +138,14 @@ def hash_secret(value: str) -> str:
         digest_size=16
     ).hexdigest()
 
+
 def sanitize_identity(value: str, max_len=64) -> str:
     if not value:
         return UNKNOWN
     value = value[:max_len]
     value = value.replace("\x00", "")
     return "".join(c if c.isprintable() else "_" for c in value)
+
 
 # Real injection structure only: ordinary passwords are full of ";", "--" and words like "union".
 # These run on passwords of any length, so no two parts of a pattern may be able to match the same text in
@@ -152,7 +171,6 @@ _LOGIN_ONLY_PATTERNS = (
      r"""['";]\s*(?:drop\s+(?:table|database)\b|delete\s+from\b|insert\s+into\b|waitfor\s+delay\b|exec\s+xp_)"""),
     ("path_traversal", r"(\.\./|\.\.\\|/etc/passwd|/windows/system32)"),
 )
-
 
 # How much of a username or password is searched. SSH clients may send far more.
 _MAX_CLASSIFIED_LOGIN = 255
@@ -200,3 +218,18 @@ def classify_pubkey_attempt(username, username_sweep) -> Classification:
         return Classification.USERNAME_SWEEP
 
     return Classification.PUBKEY_GUESS
+
+
+async def finish_or_cancel(tasks: set[asyncio.Task]):
+    """Wait for tasks and cancel those still running after SHUTDOWN_GRACE.
+
+    One that outlived the database would open it again.
+    """
+    if not tasks:
+        return
+    _, running = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE)
+    if running:
+        log.warning("[SHUTDOWN] Cancelling %d tasks that did not finish in time", len(running))
+        for task in running:
+            task.cancel()
+        await asyncio.wait(running)

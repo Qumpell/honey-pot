@@ -10,6 +10,7 @@ from app.ssh.ssh_server import HoneySSHServer
 from app.stats import StatsManager
 from app.utils import now_iso, log, SupportedProtocols, Event, EventType, Classification
 import asyncio
+from contextlib import suppress
 from app.startup import start_ssh_honeypot, start_telnet_honeypot
 import signal
 from prometheus_client import start_http_server
@@ -54,7 +55,7 @@ async def main():
     stats = StatsManager(database)
     await stats.load_today_stats()
     recorder = EventRecorder(database, stats)
-    asyncio.create_task(stats.run_background_saver(interval=30))
+    stats_saver = asyncio.create_task(stats.run_background_saver(interval=30))
 
     # Created here so that shutdown can stop their cleanup tasks.
     # Grants and scan rows are per protocol. Detection and scan bursts look at both together.
@@ -89,14 +90,15 @@ async def main():
         log.info("[SHUTDOWN] Stopping servers...")
 
         try:
-            await HoneySSHServer.close_all_sessions()
+            # Stop listening first, so that nothing new arrives while the sessions close.
             ssh_server.close()
+            await HoneySSHServer.close_all_sessions()
             await asyncio.wait_for(ssh_server.wait_closed(), timeout=3.0)
         except Exception as e:
             log.error(f"SSH stop error: {e}")
 
         try:
-            await asyncio.wait_for(telnet_server.stop(), timeout=3.0)
+            await telnet_server.stop()
         except Exception as e:
             log.error(f"Telnet stop error: {e}")
 
@@ -108,6 +110,11 @@ async def main():
 
         await ssh_auth_manager.close_cleaning_task()
         await telnet_auth_manager.close_cleaning_task()
+
+        # It would otherwise still be running when the database is closed.
+        stats_saver.cancel()
+        with suppress(asyncio.CancelledError):
+            await stats_saver
 
         log.info("[SHUTDOWN] Flushing final stats to database...")
         try:
