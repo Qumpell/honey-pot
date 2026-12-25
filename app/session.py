@@ -149,6 +149,16 @@ class SessionService:
         }
 
 
+@dataclass(frozen=True)
+class _KeyOffer:
+    """The answer a public key got when first offered, and what the row of its grant holds."""
+    granted: bool
+    raw: str
+    parsed: dict
+    attempts: int
+    threshold: int
+
+
 class ClientSession:
     """What is known about one connection."""
 
@@ -160,6 +170,10 @@ class ClientSession:
         # Counted for the whole connection, so that a new channel does not start over.
         self.command_count = 0
         self.sequence = CommandSequence()
+        # By username and fingerprint.
+        self._key_offers: dict[tuple[str, str], _KeyOffer] = {}
+        # The key to credit if the login completes now. None after a password.
+        self._latest_offer: _KeyOffer | None = None
 
     @property
     def _tag(self) -> str:
@@ -167,6 +181,7 @@ class ClientSession:
 
     async def password_attempt(self, username: str, password: str) -> bool:
         """Store a password login and return whether it was granted."""
+        self._latest_offer = None
         name = sanitize_identity(username)
         password_hash = hash_secret(password)
         log.info("[%s] Password attempt user=%r pass='<redacted>' (len=%d)",
@@ -177,28 +192,49 @@ class ClientSession:
         detections = self.service.detector.password_attempt(self.peer.ip, name, password or "")
         classification = classify_attempt(username, password, self.start_time, _is_sweep(detections))
 
-        await self._record_login(
-            EventType.AUTH_ATTEMPT, EventType.AUTH_GRANTED, f"{name}:{password_hash}",
-            {"username": name, "password_hash": password_hash}, classification, detections,
-            granted, attempts, threshold)
+        raw = f"{name}:{password_hash}"
+        parsed = {"username": name, "password_hash": password_hash}
+        await self._record(EventType.AUTH_ATTEMPT, raw, parsed, classification,
+                           _with_detections({}, detections))
+        if granted:
+            await self._record_grant(EventType.AUTH_GRANTED, raw, parsed, attempts, threshold)
         return granted
 
     async def public_key_attempt(self, username: str, fingerprint: str) -> bool:
-        """Store a public-key login and return whether it was granted."""
+        """Store a public key that was offered and return whether it is accepted.
+
+        SSH offers an accepted key twice, to ask about it and then signed, so a repeat only gets the same
+        answer. login_completed() stores the grant.
+        """
+        offer = self._key_offers.get((username, fingerprint))
+        if offer:
+            self._latest_offer = offer
+            return offer.granted
+
         name = sanitize_identity(username)
 
         auth = self.service.auth_manager
         granted, attempts, threshold = await auth.register_attempt(self.peer.ip)
+        raw = f"{name}:{fingerprint}"
+        parsed = {"username": name, "pub_key": fingerprint}
+        offer = _KeyOffer(granted, raw, parsed, attempts, threshold)
+        self._key_offers[username, fingerprint] = self._latest_offer = offer
         detections = self.service.detector.key_attempt(self.peer.ip, name)
         classification = classify_pubkey_attempt(username, _is_sweep(detections))
 
         log.info("[%s] Public key attempt user=%r key='%s'", self._tag, name, fingerprint)
 
-        await self._record_login(
-            EventType.AUTH_ATTEMPT_PUBKEY, EventType.AUTH_GRANTED_PUBKEY, f"{name}:{fingerprint}",
-            {"username": name, "pub_key": fingerprint}, classification, detections,
-            granted, attempts, threshold)
+        # Shielded, as a repeat does not store it again if this request is cancelled.
+        await asyncio.shield(self._record(EventType.AUTH_ATTEMPT_PUBKEY, raw, parsed, classification,
+                                          _with_detections({}, detections)))
         return granted
+
+    async def login_completed(self):
+        """Store the grant of a public-key login, now that the client has shown it holds the key."""
+        offer, self._latest_offer = self._latest_offer, None
+        if offer and offer.granted:
+            await self._record_grant(EventType.AUTH_GRANTED_PUBKEY, offer.raw, offer.parsed,
+                                     offer.attempts, offer.threshold)
 
     def open_shell(self, username: str) -> FakeShell | None:
         """A fake shell, if the client's address has been granted one."""
@@ -252,17 +288,11 @@ class ClientSession:
             else:
                 await self.service.store.update_details(window.row_id, to_json(details))
 
-    async def _record_login(self, attempt_event: EventType, granted_event: EventType, raw: str, parsed: dict,
-                            classification: Classification, detections: list[dict], granted: bool,
-                            attempts: int, threshold: int):
-        await self._record(attempt_event, raw, parsed, classification, _with_detections({}, detections))
-
-        if not granted:
-            return
-
+    async def _record_grant(self, event_type: EventType, raw: str, parsed: dict, attempts: int,
+                            threshold: int):
         log.info("[%s] Granting fake shell to %s (%d/%d)", self._tag, self.peer.ip, attempts, threshold)
         details = {"attempts": attempts, "threshold": threshold} if self.service.profile.grant_details else {}
-        await self._record(granted_event, raw, parsed, Classification.HONEYPOT_GRANT, details)
+        await self._record(event_type, raw, parsed, Classification.HONEYPOT_GRANT, details)
 
     async def _record(self, event_type: EventType, raw: str, parsed: dict, classification: Classification,
                       details: dict | None = None, *, in_session: bool = True) -> int:
