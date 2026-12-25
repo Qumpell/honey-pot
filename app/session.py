@@ -169,7 +169,7 @@ class ClientSession:
         """Store a password login and return whether it was granted."""
         name = sanitize_identity(username)
         password_hash = hash_secret(password)
-        log.info("[%s] Password attempt user='%s' pass='<redacted>' (len=%d)",
+        log.info("[%s] Password attempt user=%r pass='<redacted>' (len=%d)",
                  self._tag, name, len(password) if password else 0)
 
         auth = self.service.auth_manager
@@ -192,7 +192,7 @@ class ClientSession:
         detections = self.service.detector.key_attempt(self.peer.ip, name)
         classification = classify_pubkey_attempt(username, _is_sweep(detections))
 
-        log.info("[%s] Public key attempt user='%s' key='%s'", self._tag, name, fingerprint)
+        log.info("[%s] Public key attempt user=%r key='%s'", self._tag, name, fingerprint)
 
         await self._record_login(
             EventType.AUTH_ATTEMPT_PUBKEY, EventType.AUTH_GRANTED_PUBKEY, f"{name}:{fingerprint}",

@@ -191,7 +191,7 @@ def _is_exploit_login(username: str, *secrets: str) -> bool:
     values = [value[:_MAX_CLASSIFIED_LOGIN] for value in (username, *secrets)]
     name = _find_pattern(_EXPLOIT_PATTERNS + _LOGIN_ONLY_PATTERNS, *values)
     if name:
-        log.warning(f"[ALARM] Detect {name} in auth attempt from {sanitize_identity(username)}")
+        log.warning("[ALARM] Detect %s in auth attempt from %r", name, sanitize_identity(username))
     return name is not None
 
 

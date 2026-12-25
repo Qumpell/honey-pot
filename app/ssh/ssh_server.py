@@ -84,7 +84,7 @@ class HoneySSHServer(asyncssh.SSHServer):
 
     def begin_auth(self, username):
         log.info(
-            "[SSH] begin_auth for username '%s'",
+            "[SSH] begin_auth for username %r",
             sanitize_identity(username),
         )
         return True
