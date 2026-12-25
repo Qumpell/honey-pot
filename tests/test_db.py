@@ -1,11 +1,14 @@
 import asyncio
 import sqlite3
+from datetime import datetime
 
 import aiosqlite
 import pytest
 
 from app import db
+from app.recorder import EventRecorder
 from app.session import Peer
+from app.stats import StatsManager
 from app.utils import Event, EventType, SupportedProtocols
 
 # The logs table as earlier versions created it: from schema.sql, or without it from the copy in db.py.
@@ -165,6 +168,31 @@ async def test_a_failed_open_closes_its_connection(tmp_path, connections, monkey
         await database.open()
 
     await assert_closed(connections[0])
+
+
+async def test_closing_waits_for_a_write_in_progress(tmp_path):
+    database = db.Database(str(tmp_path / "honeypot.db"))
+    await database.open()
+    writing = asyncio.create_task(database.log_event(event("last")))
+    await asyncio.sleep(0)  # the write is waiting for SQLite
+
+    await database.close()
+
+    try:
+        assert await writing == 1
+        assert await stored(database) == [("last", None)]
+    finally:
+        await database.close()
+
+
+async def test_an_event_is_counted_by_the_time_it_is_stored(database):
+    stats = StatsManager(database)
+
+    await EventRecorder(database, stats).log_event(event("first"))
+    await stats.flush()
+
+    summary = await database.get_daily_summary(datetime.now().strftime("%Y-%m-%d"))
+    assert summary and summary["total"] == 1
 
 
 async def test_the_rows_of_one_connection_share_its_id(ssh_service, database, grant_on_second_attempt):

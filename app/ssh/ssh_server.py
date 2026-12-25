@@ -6,7 +6,7 @@ from app.config import MAX_SESSION_DURATION, SESSION_IDLE_TIMEOUT
 from app.limits import ConnectionDeadline, ConnectionLimiter
 from app.session import ClientSession, Peer, SessionService
 from app.ssh.ssh_session import HoneySSHSession
-from app.utils import log, UNKNOWN, normalize_str, sanitize_identity
+from app.utils import log, UNKNOWN, normalize_str, sanitize_identity, finish_or_cancel
 
 MAX_CHANNELS = 4
 # Output waiting for a client that is not taking it, above which the connection is dropped.
@@ -15,6 +15,7 @@ MAX_UNSENT_OUTPUT = 1024 * 1024
 class HoneySSHServer(asyncssh.SSHServer):
     _all_connections = set()
     _scan_tasks = set()
+    _input_tasks = set()
     # Set by connection_made(), which asyncssh calls before anything else.
     client: ClientSession
 
@@ -149,10 +150,21 @@ class HoneySSHServer(asyncssh.SSHServer):
 
     @staticmethod
     def _log_scan_error_handler(task):
-        try:
-            task.result()
-        except Exception as e:
-            log.error(f"[SSH] Error logging scan event: {e}")
+        if not task.cancelled() and task.exception():
+            log.error(f"[SSH] Error logging scan event: {task.exception()}")
+
+    @classmethod
+    def run_input_task(cls, coroutine):
+        """Process input in the background. close_all_sessions() waits for it."""
+        task = asyncio.create_task(coroutine)
+        cls._input_tasks.add(task)
+        task.add_done_callback(cls._input_tasks.discard)
+        task.add_done_callback(cls._log_input_error_handler)
+
+    @staticmethod
+    def _log_input_error_handler(task):
+        if not task.cancelled() and task.exception():
+            log.error(f"Buffer error: {task.exception()}")
 
     @classmethod
     async def close_all_sessions(cls):
@@ -161,9 +173,10 @@ class HoneySSHServer(asyncssh.SSHServer):
             for conn in list(cls._all_connections):
                 conn.close()
             await asyncio.gather(*[c.wait_closed() for c in cls._all_connections], return_exceptions=True)
+        # Commands that had arrived are still being stored.
+        await finish_or_cancel(cls._input_tasks)
         # Connections that never logged in are stored once they have closed.
-        if cls._scan_tasks:
-            await asyncio.wait(cls._scan_tasks, timeout=2.0)
+        await finish_or_cancel(cls._scan_tasks)
 
     async def _log_scan_event(self):
         try:

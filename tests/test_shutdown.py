@@ -1,20 +1,23 @@
 import asyncio
+import contextlib
 import json
 import sqlite3
 from datetime import datetime
 
 import asyncssh
+import pytest
 
 import main
 from app import db
+from app.ssh.ssh_server import HoneySSHServer
 from app.telnet.telnet_server import HoneyTelnetServer
-from app.utils import now_iso
+from app.utils import EventType, now_iso
 from tests.helpers import GRANTED_PASSWORD, LOOPBACK, TIMEOUT, USERNAME, connect_ssh
 
 
-def cleanup_tasks():
+def tasks_running(qualname):
     return [task for task in asyncio.all_tasks()
-            if getattr(task.get_coro(), "__qualname__", "") == "AuthManager._periodic_cleanup"]
+            if getattr(task.get_coro(), "__qualname__", "") == qualname and not task.done()]
 
 
 async def start_main(path, monkeypatch):
@@ -111,8 +114,8 @@ async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monke
     await earlier.close()
 
     app, ports = await start_main(path, monkeypatch)
-    running = cleanup_tasks()
-    assert len(running) == 2
+    assert len(tasks_running("AuthManager._periodic_cleanup")) == 2
+    assert len(tasks_running("StatsManager.run_background_saver")) == 1
 
     async with connect_ssh(ports["ssh"]):
         pass
@@ -124,7 +127,8 @@ async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monke
 
     await stop_main(app)
 
-    assert [task for task in running if not task.done()] == []
+    assert tasks_running("AuthManager._periodic_cleanup") == []
+    assert tasks_running("StatsManager.run_background_saver") == []
 
     stored = sqlite3.connect(path)
     try:
@@ -136,3 +140,102 @@ async def test_main_stores_both_protocols_and_shuts_down_cleanly(tmp_path, monke
                     for event in ("auth_attempt", "auth_granted")]
     # The ten from before and the four events above, written out on shutdown.
     assert summary == [(14,)]
+
+
+def delay_writes(monkeypatch, event_type, seconds):
+    """Make storing events of one type take longer. The result is set once one is waiting."""
+    writing = asyncio.Event()
+    log_event = db.Database.log_event
+
+    async def delayed(database, event):
+        if event.event_type is event_type:
+            writing.set()
+            await asyncio.sleep(seconds)
+        return await log_event(database, event)
+
+    monkeypatch.setattr(db.Database, "log_event", delayed)
+    return writing
+
+
+@contextlib.asynccontextmanager
+async def command_sent(protocol, port):
+    """Log in and send a command, without waiting for its output."""
+    if protocol == "ssh":
+        async with connect_ssh(port) as conn:
+            await conn.create_process("whoami")
+            yield
+        return
+    reader, writer = await asyncio.open_connection(LOOPBACK, port)
+    for line, answer in (("", b"login: "), (f"{USERNAME}\r\n", b"Password: "), (f"{GRANTED_PASSWORD}\r\n", b"$ ")):
+        writer.write(line.encode())
+        await asyncio.wait_for(reader.readuntil(answer), TIMEOUT)
+    writer.write(b"whoami\r\n")
+    try:
+        yield
+    finally:
+        writer.close()
+
+
+@contextlib.asynccontextmanager
+async def left_without_login(protocol, port):
+    reader, writer = await asyncio.open_connection(LOOPBACK, port)
+    await asyncio.wait_for(reader.read(1), TIMEOUT)
+    writer.close()
+    yield
+
+
+@pytest.mark.parametrize("protocol", ["ssh", "telnet"])
+async def test_shutdown_stores_a_command_that_is_still_being_processed(tmp_path, monkeypatch, protocol):
+    writing = delay_writes(monkeypatch, EventType.COMMAND, 0.5)
+    path = str(tmp_path / "main.db")
+    app, ports = await start_main(path, monkeypatch)
+
+    async with command_sent(protocol, ports[protocol]):
+        await asyncio.wait_for(writing.wait(), TIMEOUT)
+        await stop_main(app)
+
+    stored = sqlite3.connect(path)
+    try:
+        assert stored.execute("SELECT raw FROM logs WHERE event_type = 'command'").fetchall() == [("whoami",)]
+    finally:
+        stored.close()
+
+
+@pytest.mark.parametrize("client, protocol, event_type, qualname", [
+    (command_sent, "ssh", EventType.COMMAND, "HoneySSHSession._run_exec"),
+    (command_sent, "telnet", EventType.COMMAND, "HoneyTelnetServer._handle_connection"),
+    (left_without_login, "ssh", EventType.CONNECTION_CLOSED, "HoneySSHServer._log_scan_event"),
+], ids=["ssh command", "telnet command", "ssh scan"])
+async def test_shutdown_cancels_a_write_that_takes_too_long(tmp_path, monkeypatch, client, protocol,
+                                                            event_type, qualname):
+    monkeypatch.setattr("app.utils.SHUTDOWN_GRACE", 0.1)
+    writing = delay_writes(monkeypatch, event_type, 60)
+    app, ports = await start_main(str(tmp_path / "main.db"), monkeypatch)
+
+    async with client(protocol, ports[protocol]):
+        await asyncio.wait_for(writing.wait(), TIMEOUT)
+        await stop_main(app)
+
+        # One left running would open the database again after it was closed.
+        assert tasks_running(qualname) == []
+
+
+async def test_shutdown_stops_listening_before_it_closes_the_sessions(tmp_path, monkeypatch):
+    app, ports = await start_main(str(tmp_path / "main.db"), monkeypatch)
+    close_all_sessions = HoneySSHServer.close_all_sessions
+    refused = []
+
+    async def checked_close():
+        try:
+            _, writer = await asyncio.open_connection(LOOPBACK, ports["ssh"])
+        except ConnectionRefusedError:
+            refused.append(True)
+        else:
+            refused.append(False)
+            writer.close()
+        await close_all_sessions()
+
+    monkeypatch.setattr(HoneySSHServer, "close_all_sessions", checked_close)
+    await stop_main(app)
+
+    assert refused == [True]

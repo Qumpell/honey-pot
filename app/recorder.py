@@ -1,6 +1,4 @@
 """Store an event: write its row, then count it. Updating a row does not count it again."""
-import asyncio
-
 from prometheus_client import Counter
 
 from app.db import Database
@@ -21,7 +19,7 @@ class EventRecorder:
         PROM_EVENTS.labels(protocol=event.protocol.value, classification=event.classification.value).inc()
 
         if self.stats:
-            asyncio.create_task(self.stats.register_event(event.classification.value))
+            await self.stats.register_event(event.classification.value)
 
         return row_id
 

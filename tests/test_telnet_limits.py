@@ -1,8 +1,10 @@
 import asyncio
 import json
 import socket
+import sqlite3
 
 import pytest
+from prometheus_client import REGISTRY
 
 from app.limits import ConnectionLimiter
 from app.telnet import telnet_session
@@ -164,3 +166,23 @@ async def test_blank_lines_do_not_hold_up_other_clients(start_server, open_clien
         await asyncio.wait_for(client.reader.read(), TIMEOUT)
 
     assert await longest_hold(monkeypatch, telnet_session.HoneyTelnetSession, send_blank_lines) < 10
+
+
+async def test_a_failed_scan_write_still_closes_the_session(start_server, open_client, database, monkeypatch):
+    async def fail(event):
+        raise sqlite3.OperationalError("disk full")
+
+    def active_sessions():
+        return REGISTRY.get_sample_value("honeypot_active_sessions", {"protocol": "telnet"}) or 0
+
+    monkeypatch.setattr(database, "log_event", fail)
+    server, port = await start_server()
+    before = active_sessions()
+    client = await open_client(port)
+
+    client.writer.write_eof()
+    # Ends only when the server closes its side.
+    await asyncio.wait_for(client.reader.read(), TIMEOUT)
+
+    await wait_until(lambda: not server.sessions)
+    assert active_sessions() == before
